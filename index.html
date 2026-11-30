@@ -191,6 +191,7 @@
 
     // Chart.js active instances registry (destroyed before redraw)
     const chartRegistry = {};
+    let dashboardChartRafId = null;
 
     // -------------------------------------------------------------------------
     // 1. UTILITIES (DECIMAL-SAFE MATH, IST DATES, CSV EXPORT, ESCAPING)
@@ -311,9 +312,11 @@
         purchasesType: 'ALL',
         ordersSearch: '',
         ordersStatus: 'ALL',
+        ordersType: 'ALL',
         prodSearch: '',
         prodMachine: 'ALL',
         prodBook: 'ALL',
+        prodType: 'ALL',
         scrapSearch: '',
         scrapStatus: 'ALL',
       },
@@ -751,6 +754,7 @@ alter table public.purchases add column if not exists final_bill_value numeric(1
 create table if not exists public.sales_orders (
   id uuid primary key default gen_random_uuid(),
   order_id text not null unique,
+  order_type text not null default 'IN_HOUSE',
   party_name text not null,
   quality text not null,
   ord_meter numeric(12,2) not null check (ord_meter > 0),
@@ -762,6 +766,7 @@ create table if not exists public.sales_orders (
   created_at timestamptz default now()
 );
 alter table public.sales_orders drop column if exists sale_rate;
+alter table public.sales_orders add column if not exists order_type text not null default 'IN_HOUSE';
 
 -- 6. PRODUCTION BEAMS (PARENT)
 create table if not exists public.production_beams (
@@ -769,6 +774,7 @@ create table if not exists public.production_beams (
   beam_no text not null unique,
   machine_id text not null references public.machines(machine_id) on update cascade,
   order_id text not null references public.sales_orders(order_id) on update cascade,
+  order_type text not null default 'IN_HOUSE',
   meter numeric(12,2) not null default 0,
   tar numeric(12,2) not null default 0,
   denier numeric(10,2) not null default 0,
@@ -778,6 +784,7 @@ create table if not exists public.production_beams (
   is_active boolean not null default true,
   created_at timestamptz default now()
 );
+alter table public.production_beams add column if not exists order_type text not null default 'IN_HOUSE';
 
 do $$
 begin
@@ -893,21 +900,39 @@ end $$;`;
     function getEnrichedOrders() {
       return state.db.sales_orders.map((o) => {
         const beams = state.db.production_beams.filter((b) => b.order_id === o.order_id);
-        const prod_meter = r2(beams.reduce((sum, b) => sum + Number(b.meter || 0), 0));
+        // A beam is running if date_complete is blank OR a machine is actively running it
+        const isBeamRunning = (b) =>
+          !b.date_complete ||
+          state.db.machines.some((m) => m.status === 'RUNNING' && m.current_beam_id === b.id);
+
+        const runningBeams = beams.filter(isBeamRunning);
+        const completedBeams = beams.filter((b) => !isBeamRunning(b));
+        const activeRunningBeam = runningBeams[0] || null;
+
+        const prod_meter = r2(completedBeams.reduce((sum, b) => sum + Number(b.meter || 0), 0));
+        const running_meter = r2(runningBeams.reduce((sum, b) => sum + Number(b.meter || 0), 0));
         const ord_meter = r2(o.ord_meter);
         const remaining_meter = Math.max(0, r2(ord_meter - prod_meter));
+
         let status = o.status_override || '';
         if (!status) {
-          if (prod_meter <= 0) status = 'PENDING';
-          else if (prod_meter >= ord_meter) status = 'COMPLETED';
-          else status = 'PRODUCING';
+          if (activeRunningBeam) status = 'RUNNING';
+          else if (prod_meter >= ord_meter && ord_meter > 0) status = 'COMPLETED';
+          else if (prod_meter > 0) status = 'PRODUCING';
+          else status = 'PENDING';
         }
+
         return {
           ...o,
+          order_type: o.order_type || 'IN_HOUSE',
           ord_meter,
           prod_meter,
+          running_meter,
           remaining_meter,
           beam_count: beams.length,
+          is_running: Boolean(activeRunningBeam),
+          running_machine_id: activeRunningBeam ? activeRunningBeam.machine_id : '',
+          running_beam_no: activeRunningBeam ? activeRunningBeam.beam_no : '',
           status,
         };
       });
@@ -918,28 +943,34 @@ end $$;`;
       const purchaseMap = Object.fromEntries(state.db.purchases.map((p) => [p.invoice_no, p]));
 
       return state.db.production_beams.map((b) => {
+        const ord = orderMap[b.order_id] || null;
+        const order_type = b.order_type || (ord ? ord.order_type : null) || 'IN_HOUSE';
+        const isOrderJob = order_type === 'JOB';
         const rawUsages = state.db.beam_yarn_usage.filter((u) => u.beam_id === b.id);
         const usages = rawUsages.map((u) => {
           const p = purchaseMap[u.invoice_no];
           const purchase_type = p?.purchase_type || 'IN_HOUSE';
+          const hideBilling = isOrderJob || purchase_type === 'JOB';
           return {
             ...u,
             purchase_type,
             quality: p?.material || '—',
             used_qty: r3(u.used_qty),
-            sales_denier: purchase_type === 'JOB' ? 0 : r2(u.sales_denier || 0),
-            billing_qty: purchase_type === 'JOB' ? 0 : r3(u.billing_qty || 0),
+            sales_denier: hideBilling ? 0 : r2(u.sales_denier || 0),
+            billing_qty: hideBilling ? 0 : r3(u.billing_qty || 0),
           };
         });
         const total_used_qty = r3(usages.reduce((sum, u) => sum + u.used_qty, 0));
-        const total_billing_qty = r3(usages.reduce((sum, u) => sum + (u.purchase_type === 'JOB' ? 0 : u.billing_qty), 0));
-        const is_job_beam = usages.length > 0 && usages.every((u) => u.purchase_type === 'JOB');
-        const has_inhouse = usages.some((u) => u.purchase_type !== 'JOB');
-        const ord = orderMap[b.order_id] || null;
+        const total_billing_qty = isOrderJob
+          ? 0
+          : r3(usages.reduce((sum, u) => sum + (u.purchase_type === 'JOB' ? 0 : u.billing_qty), 0));
+        const is_job_beam = isOrderJob || (usages.length > 0 && usages.every((u) => u.purchase_type === 'JOB'));
+        const has_inhouse = !isOrderJob && usages.some((u) => u.purchase_type !== 'JOB');
         const run_status = b.date_complete ? 'COMPLETED' : 'RUNNING';
 
         return {
           ...b,
+          order_type,
           party_name: ord ? ord.party_name : '—',
           quality: ord ? ord.quality : '—',
           usages,
@@ -1262,10 +1293,22 @@ end $$;`;
     });
 
     function destroyAllCharts() {
+      if (dashboardChartRafId !== null) {
+        cancelAnimationFrame(dashboardChartRafId);
+        dashboardChartRafId = null;
+      }
       Object.keys(chartRegistry).forEach((k) => {
         try { chartRegistry[k].destroy(); } catch {}
         delete chartRegistry[k];
       });
+      if (typeof Chart !== 'undefined' && typeof Chart.getChart === 'function') {
+        ['chartProdVsOrder', 'chartYarnQuality', 'chartPurchaseTime', 'chartScrapTime'].forEach((id) => {
+          const existing = Chart.getChart(id);
+          if (existing) {
+            try { existing.destroy(); } catch {}
+          }
+        });
+      }
     }
 
     function render() {
@@ -1315,7 +1358,7 @@ end $$;`;
       const idleMachines = machines.filter((m) => m.status === 'IDLE').length;
 
       const totalOrders = orders.length;
-      const producingOrders = orders.filter((o) => o.status === 'PRODUCING').length;
+      const runningOrders = orders.filter((o) => o.status === 'RUNNING' || o.status === 'PRODUCING').length;
       const completedOrders = orders.filter((o) => o.status === 'COMPLETED').length;
 
       const totalOrderMeters = r2(orders.reduce((s, o) => s + o.ord_meter, 0));
@@ -1361,7 +1404,7 @@ end $$;`;
         <div class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-3 sm:gap-4">
           ${kpiCard('Total Machines', totalMachines, `${runningMachines} Running • ${idleMachines} Idle`)}
           ${kpiCard('Running Machines', runningMachines, idleMachines ? `${idleMachines} Idle` : 'All active or none', 'text-ok')}
-          ${kpiCard('Sales Orders', totalOrders, `${producingOrders} Producing • ${completedOrders} Done`, 'text-accent')}
+          ${kpiCard('Sales Orders', totalOrders, `${runningOrders} Running/Active • ${completedOrders} Done`, 'text-accent')}
           ${kpiCard('Order Meters', `${totalOrderMeters.toLocaleString('en-IN')} m`, `Produced: ${totalProducedMeters.toLocaleString('en-IN')} m`)}
           ${kpiCard('Available Yarn', `${totalAvailYarn.toFixed(2)} kg`, `Scrap: ${totalScrapQty.toFixed(2)} kg`, 'text-ok')}
           ${kpiCard('Pending PO Queue', pendingPOs, `${state.db.purchases.length} Lots Received`, 'text-warn')}
@@ -1416,29 +1459,20 @@ end $$;`;
             ${
               qualityRows.length === 0
                 ? `<p class="text-sm text-muted py-6 text-center">No yarn stock yet.</p>`
-                : `<div class="overflow-x-auto">
-                    <table class="w-full text-xs text-left">
-                      <thead class="text-muted border-b border-elevated">
-                        <tr>
-                          <th class="py-2 pr-3">QUALITY</th>
-                          <th class="py-2 px-2 text-right">PURCHASED</th>
-                          <th class="py-2 px-2 text-right">USED</th>
-                          <th class="py-2 px-2 text-right">SCRAP</th>
-                          <th class="py-2 pl-2 text-right">AVAILABLE</th>
-                        </tr>
-                      </thead>
-                      <tbody class="divide-y divide-elevated/50 tabular-nums">
-                        ${qualityRows.map(([q, d]) => `
-                          <tr>
-                            <td class="py-2 pr-3 font-medium text-ink">${esc(q)}</td>
-                            <td class="py-2 px-2 text-right text-inkSoft">${d.purchased.toFixed(2)}</td>
-                            <td class="py-2 px-2 text-right text-inkSoft">${d.used.toFixed(2)}</td>
-                            <td class="py-2 px-2 text-right text-[#F4B4CB]">${d.scrap.toFixed(2)}</td>
-                            <td class="py-2 pl-2 text-right font-bold text-ok">${d.avail.toFixed(2)} kg</td>
-                          </tr>
-                        `).join('')}
-                      </tbody>
-                    </table>
+                : `<div class="grid grid-cols-1 sm:grid-cols-2 gap-3 tabular-nums">
+                    ${qualityRows.map(([q, d]) => `
+                      <div class="rounded-xl bg-base border border-elevated p-3.5 space-y-2">
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="font-bold text-xs text-ink truncate">${esc(q)}</span>
+                          <span class="text-xs font-bold text-ok shrink-0">${d.avail.toFixed(2)} kg</span>
+                        </div>
+                        <div class="grid grid-cols-3 gap-2 pt-2 border-t border-elevated/60 text-[11px]">
+                          <div><span class="text-muted block text-[10px]">PURCHASED</span><span class="text-inkSoft font-semibold">${d.purchased.toFixed(2)}</span></div>
+                          <div><span class="text-muted block text-[10px]">USED</span><span class="text-accent font-semibold">${d.used.toFixed(2)}</span></div>
+                          <div><span class="text-muted block text-[10px]">SCRAP</span><span class="text-[#F4B4CB] font-semibold">${d.scrap.toFixed(2)}</span></div>
+                        </div>
+                      </div>
+                    `).join('')}
                   </div>`
             }
           </section>
@@ -1451,32 +1485,27 @@ end $$;`;
             ${
               orders.length === 0
                 ? `<p class="text-sm text-muted py-6 text-center">No sales orders yet.</p>`
-                : `<div class="overflow-x-auto">
-                    <table class="w-full text-xs text-left">
-                      <thead class="text-muted border-b border-elevated">
-                        <tr>
-                          <th class="py-2 pr-3">ORDER / PARTY</th>
-                          <th class="py-2 px-2">QUALITY</th>
-                          <th class="py-2 px-2 text-right">ENDS</th>
-                          <th class="py-2 px-2 text-right">METER</th>
-                          <th class="py-2 pl-2 text-right">STATUS</th>
-                        </tr>
-                      </thead>
-                      <tbody class="divide-y divide-elevated/50">
-                        ${orders.slice(0, 6).map((o) => `
-                          <tr>
-                            <td class="py-2 pr-3">
-                              <div class="font-semibold text-ink">${esc(o.party_name)}</div>
-                              <div class="text-[10px] text-muted">${esc(o.order_id)}</div>
-                            </td>
-                            <td class="py-2 px-2 text-inkSoft">${esc(o.quality)}</td>
-                            <td class="py-2 px-2 text-right tabular-nums text-inkSoft">${r2(o.tar)}</td>
-                            <td class="py-2 px-2 text-right tabular-nums text-ink">${r2(o.prod_meter)} / ${r2(o.ord_meter)} m</td>
-                            <td class="py-2 pl-2 text-right">${statusBadge(o.status)}</td>
-                          </tr>
-                        `).join('')}
-                      </tbody>
-                    </table>
+                : `<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    ${orders.slice(0, 6).map((o) => `
+                      <div class="rounded-xl bg-base border border-elevated p-3.5 space-y-2">
+                        <div class="flex items-start justify-between gap-2">
+                          <div class="min-w-0">
+                            <div class="font-bold text-xs text-ink truncate">${esc(o.party_name)}</div>
+                            <div class="text-[10px] text-muted flex items-center gap-1.5 mt-0.5">
+                              <span>${esc(o.order_id)}</span>
+                              <span>•</span>
+                              <span class="${o.order_type === 'JOB' ? 'text-warn font-semibold' : 'text-accent font-semibold'}">${o.order_type === 'JOB' ? 'JOB' : 'IN-HOUSE'}</span>
+                            </div>
+                          </div>
+                          ${statusBadge(o.status)}
+                        </div>
+                        <div class="text-[11px] text-inkSoft truncate">${esc(o.quality)}</div>
+                        <div class="flex items-center justify-between pt-2 border-t border-elevated/60 text-[11px] tabular-nums">
+                          <span class="text-muted">Ends: <strong class="text-ink">${r2(o.tar)}</strong></span>
+                          <span class="font-semibold text-ink">${r2(o.prod_meter)} / ${r2(o.ord_meter)} m</span>
+                        </div>
+                      </div>
+                    `).join('')}
                   </div>`
             }
           </section>
@@ -1503,11 +1532,20 @@ end $$;`;
         </div>
       `;
 
-      requestAnimationFrame(() => renderDashboardCharts(orders, lots, scraps));
+      if (dashboardChartRafId !== null) {
+        cancelAnimationFrame(dashboardChartRafId);
+      }
+      dashboardChartRafId = requestAnimationFrame(() => {
+        dashboardChartRafId = null;
+        if (state.activeTab !== 'dashboard') return;
+        renderDashboardCharts(orders, lots, scraps);
+      });
     }
 
     function renderDashboardCharts(orders, lots, scraps) {
       if (typeof Chart === 'undefined') return;
+      destroyAllCharts();
+
       const axisStyle = {
         ticks: { color: '#B8B2C4', font: { size: 11 } },
         grid: { color: 'rgba(67,61,75,0.45)' },
@@ -1620,58 +1658,55 @@ end $$;`;
           </select>
         </div>
 
-        <div class="bg-surface border border-elevated rounded-2xl overflow-hidden">
-          <div class="overflow-x-auto">
-            <table class="w-full text-xs sm:text-sm text-left">
-              <thead class="bg-base/70 text-[11px] uppercase text-muted border-b border-elevated">
-                <tr>
-                  <th class="px-4 py-3">MACHINE ID</th>
-                  <th class="px-4 py-3">NAME M</th>
-                  <th class="px-4 py-3">STATUS</th>
-                  <th class="px-4 py-3">CUR PROG</th>
-                  <th class="px-4 py-3">ORDER / PARTY</th>
-                  <th class="px-4 py-3">QUALITY</th>
-                  <th class="px-4 py-3 text-right">METER</th>
-                  <th class="px-4 py-3 text-right">TAR / PANNO</th>
-                  <th class="px-4 py-3 text-right">ACTIONS</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-elevated/60 tabular-nums">
-                ${
-                  filtered.length === 0
-                    ? `<tr><td colspan="9" class="px-4 py-10 text-center text-muted">No machines found. Click <strong>+ Add Machine</strong> to add your warping machines.</td></tr>`
-                    : filtered.map((m) => `
-                        <tr class="hover:bg-elevated/30 transition">
-                          <td class="px-4 py-3 font-bold text-accent">${esc(m.machine_id)}</td>
-                          <td class="px-4 py-3 font-medium text-ink">${esc(m.name_m)}</td>
-                          <td class="px-4 py-3">${statusBadge(m.status)}</td>
-                          <td class="px-4 py-3 font-bold text-ink">${m.cur_prog ? '#' + esc(m.cur_prog) : '—'}</td>
-                          <td class="px-4 py-3">
-                            ${
-                              m.order_id
-                                ? `<div class="font-medium text-ink">${esc(m.order_party)}</div><div class="text-[11px] text-muted">${esc(m.order_id)}</div>`
-                                : '<span class="text-muted">—</span>'
-                            }
-                          </td>
-                          <td class="px-4 py-3 text-inkSoft">${esc(m.quality || '—')}</td>
-                          <td class="px-4 py-3 text-right text-ink">${m.meter ? m.meter + ' m' : '—'}</td>
-                          <td class="px-4 py-3 text-right text-inkSoft">${m.tar || m.panno ? `${m.tar || '—'} / ${m.panno || '—'}` : '—'}</td>
-                          <td class="px-4 py-3 text-right whitespace-nowrap space-x-1.5">
-                            ${
-                              m.status === 'RUNNING' && m.cur_prog
-                                ? `<button onclick="confirmCompleteMachine('${esc(m.id)}')" class="px-2.5 py-1 rounded-lg bg-ok/15 hover:bg-ok/25 text-ok border border-ok/35 text-xs font-semibold">Complete</button>`
-                                : `<button onclick="openProductionModal(null, '${esc(m.machine_id)}')" class="px-2.5 py-1 rounded-lg bg-accent/20 hover:bg-accent/30 text-accent border border-accent/40 text-xs font-semibold">Assign Beam</button>`
-                            }
-                            <button onclick="openMachineModal('${esc(m.id)}')" class="px-2.5 py-1 rounded-lg bg-base border border-elevated hover:border-accent text-xs text-inkSoft">Edit</button>
-                            <button onclick="confirmDeleteMachine('${esc(m.id)}')" class="px-2.5 py-1 rounded-lg bg-wine/20 hover:bg-wine/35 text-[#F4B4CB] text-xs">Del</button>
-                          </td>
-                        </tr>
-                      `).join('')
-                }
-              </tbody>
-            </table>
-          </div>
-        </div>
+        ${
+          filtered.length === 0
+            ? `<div class="bg-surface border border-elevated rounded-2xl p-10 text-center text-muted text-sm">No machines found. Click <strong>+ Add Machine</strong> to add your warping machines.</div>`
+            : `<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 tabular-nums">
+                ${filtered.map((m) => `
+                  <div class="bg-surface border ${m.status === 'RUNNING' ? 'border-ok/45' : m.status === 'MAINTENANCE' ? 'border-warn/45' : 'border-elevated'} rounded-2xl p-4 flex flex-col justify-between gap-4 hover:border-accent/60 transition">
+                    <div class="space-y-3">
+                      <div class="flex items-start justify-between gap-2">
+                        <div>
+                          <div class="flex items-center gap-2">
+                            <span class="text-base font-bold text-accent">${esc(m.machine_id)}</span>
+                            <span class="text-sm font-semibold text-ink">${esc(m.name_m)}</span>
+                          </div>
+                          <p class="text-[11px] text-muted mt-0.5">${m.cur_prog ? `Active Beam: <strong class="text-ink">#${esc(m.cur_prog)}</strong>` : 'No active beam assigned'}</p>
+                        </div>
+                        ${statusBadge(m.status)}
+                      </div>
+
+                      ${
+                        m.order_id
+                          ? `<div class="rounded-xl bg-base border border-elevated/80 p-3 space-y-2 text-xs">
+                               <div class="flex items-center justify-between gap-2">
+                                 <span class="font-semibold text-ink truncate">${esc(m.order_party)}</span>
+                                 <span class="text-[11px] text-accent font-semibold shrink-0">${esc(m.order_id)}</span>
+                               </div>
+                               <div class="text-inkSoft truncate">${esc(m.quality)}</div>
+                               <div class="grid grid-cols-3 gap-2 pt-2 border-t border-elevated/60 text-center">
+                                 <div><span class="text-[10px] text-muted block">METER</span><span class="font-bold text-ink">${m.meter ? m.meter + ' m' : '—'}</span></div>
+                                 <div><span class="text-[10px] text-muted block">TAR</span><span class="font-semibold text-inkSoft">${m.tar || '—'}</span></div>
+                                 <div><span class="text-[10px] text-muted block">PANNO</span><span class="font-semibold text-inkSoft">${m.panno || '—'}</span></div>
+                               </div>
+                             </div>`
+                          : `<div class="rounded-xl bg-base/60 border border-dashed border-elevated p-3 text-xs text-muted text-center">Machine ready for next beam assignment</div>`
+                      }
+                    </div>
+
+                    <div class="flex items-center justify-end gap-2 pt-3 border-t border-elevated/70">
+                      ${
+                        m.status === 'RUNNING' && m.cur_prog
+                          ? `<button onclick="confirmCompleteMachine('${esc(m.id)}')" class="flex-1 py-2 px-3 rounded-xl bg-ok/15 hover:bg-ok/25 text-ok border border-ok/35 text-xs font-semibold transition">Complete Beam</button>`
+                          : `<button onclick="openProductionModal(null, '${esc(m.machine_id)}')" class="flex-1 py-2 px-3 rounded-xl bg-accent/20 hover:bg-accent/30 text-accent border border-accent/40 text-xs font-semibold transition">Assign Beam</button>`
+                      }
+                      <button onclick="openMachineModal('${esc(m.id)}')" class="px-3 py-2 rounded-xl bg-base border border-elevated hover:border-accent text-xs text-inkSoft transition">Edit</button>
+                      <button onclick="confirmDeleteMachine('${esc(m.id)}')" class="px-3 py-2 rounded-xl bg-wine/20 hover:bg-wine/35 text-[#F4B4CB] text-xs transition">Del</button>
+                    </div>
+                  </div>
+                `).join('')}
+              </div>`
+        }
       `;
     }
 
@@ -1746,57 +1781,48 @@ end $$;`;
           </select>
         </div>
 
-        <div class="bg-surface border border-elevated rounded-2xl overflow-hidden">
-          <div class="overflow-x-auto">
-            <table class="w-full text-xs sm:text-sm text-left">
-              <thead class="bg-base/70 text-[11px] uppercase text-muted border-b border-elevated">
-                <tr>
-                  <th class="px-4 py-3">INVOICE NO</th>
-                  <th class="px-4 py-3">PLACE / TAG</th>
-                  <th class="px-4 py-3">TYPE</th>
-                  <th class="px-4 py-3">DATE</th>
-                  <th class="px-4 py-3">DEALER</th>
-                  <th class="px-4 py-3">QUALITY</th>
-                  <th class="px-4 py-3 text-right">QTY</th>
-                  <th class="px-4 py-3 text-right">USED</th>
-                  <th class="px-4 py-3 text-right">BALANCE</th>
-                  <th class="px-4 py-3 text-right">AVAILABLE</th>
-                  <th class="px-4 py-3 text-center">BEAMS</th>
-                  <th class="px-4 py-3 text-right">STATUS</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-elevated/60 tabular-nums">
-                ${
-                  filtered.length === 0
-                    ? `<tr><td colspan="12" class="px-4 py-10 text-center text-muted">No stock records yet. Receive a purchase bill or job yarn lot to see it here automatically.</td></tr>`
-                    : filtered.map((l) => `
-                        <tr onclick="openStockDetailModal('${esc(l.invoice_no)}')" class="hover:bg-elevated/35 cursor-pointer transition">
-                          <td class="px-4 py-3 font-bold text-accent">${esc(l.invoice_no)}</td>
-                          <td class="px-4 py-3" onclick="event.stopPropagation(); openChangePlaceTagModal('${esc(l.id)}');">
-                            <button type="button" class="inline-flex items-center gap-1 hover:opacity-85 transition" title="Click to attach or change Place / Outsourcing Tag">
-                              ${placeTagBadge(l.place_tag)}
-                              <span class="text-[10px] text-muted">✎</span>
-                            </button>
-                          </td>
-                          <td class="px-4 py-3">${statusBadge(l.purchase_type === 'JOB' ? 'JOB' : 'IN_HOUSE')}</td>
-                          <td class="px-4 py-3 text-inkSoft whitespace-nowrap">${formatDateIN(l.purchase_date)}</td>
-                          <td class="px-4 py-3 text-ink">${esc(l.dealer)}</td>
-                          <td class="px-4 py-3 text-inkSoft">${esc(l.quality)}</td>
-                          <td class="px-4 py-3 text-right text-ink">${l.qty.toFixed(3)}</td>
-                          <td class="px-4 py-3 text-right text-inkSoft">${l.used_qty.toFixed(3)}</td>
-                          <td class="px-4 py-3 text-right text-inkSoft">${l.balance_qty.toFixed(3)}</td>
-                          <td class="px-4 py-3 text-right font-bold ${l.available_qty > 0 ? 'text-ok' : 'text-muted'}">${l.available_qty.toFixed(3)}</td>
-                          <td class="px-4 py-3 text-center">
-                            <span class="px-2 py-0.5 rounded-lg bg-accent/15 text-accent border border-accent/30 text-xs font-bold">${l.beam_count}</span>
-                          </td>
-                          <td class="px-4 py-3 text-right">${statusBadge(l.status)}</td>
-                        </tr>
-                      `).join('')
-                }
-              </tbody>
-            </table>
-          </div>
-        </div>
+        ${
+          filtered.length === 0
+            ? `<div class="bg-surface border border-elevated rounded-2xl p-10 text-center text-muted text-sm">No stock records yet. Receive a purchase bill or job yarn lot to see it here automatically.</div>`
+            : `<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 tabular-nums">
+                ${filtered.map((l) => `
+                  <div onclick="openStockDetailModal('${esc(l.invoice_no)}')" class="bg-surface border ${l.is_outsourced ? 'border-wine/50' : 'border-elevated'} hover:border-accent rounded-2xl p-4 cursor-pointer flex flex-col justify-between gap-3.5 transition">
+                    <div class="space-y-3">
+                      <div class="flex items-start justify-between gap-2">
+                        <div class="min-w-0">
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <span class="text-base font-bold text-accent">${esc(l.invoice_no)}</span>
+                            ${statusBadge(l.purchase_type === 'JOB' ? 'JOB' : 'IN_HOUSE')}
+                          </div>
+                          <p class="text-[11px] text-muted mt-1">${formatDateIN(l.purchase_date)} • ${esc(l.dealer)}</p>
+                        </div>
+                        ${statusBadge(l.status)}
+                      </div>
+
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <span class="text-xs font-semibold text-ink">${esc(l.quality)}</span>
+                        <button type="button" onclick="event.stopPropagation(); openChangePlaceTagModal('${esc(l.id)}');" class="inline-flex items-center gap-1 hover:opacity-85 transition" title="Click to attach or change Place / Outsourcing Tag">
+                          ${placeTagBadge(l.place_tag)}
+                          <span class="text-[10px] text-muted">✎</span>
+                        </button>
+                      </div>
+
+                      <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-xl bg-base border border-elevated/80 p-3 text-center">
+                        <div><span class="text-[10px] text-muted block">QTY</span><span class="text-xs font-semibold text-ink">${l.qty.toFixed(2)}</span></div>
+                        <div><span class="text-[10px] text-muted block">USED</span><span class="text-xs font-semibold text-accent">${l.used_qty.toFixed(2)}</span></div>
+                        <div><span class="text-[10px] text-muted block">BAL</span><span class="text-xs font-semibold text-inkSoft">${l.balance_qty.toFixed(2)}</span></div>
+                        <div><span class="text-[10px] text-ok block font-semibold">AVAIL</span><span class="text-xs font-bold ${l.available_qty > 0 ? 'text-ok' : 'text-muted'}">${l.available_qty.toFixed(2)}</span></div>
+                      </div>
+                    </div>
+
+                    <div class="flex items-center justify-between pt-2.5 border-t border-elevated/70 text-xs">
+                      <span class="text-muted">Beams Produced: <strong class="px-2 py-0.5 rounded-md bg-accent/15 text-accent border border-accent/30">${l.beam_count}</strong></span>
+                      <span class="text-accent font-semibold">View Lot →</span>
+                    </div>
+                  </div>
+                `).join('')}
+              </div>`
+        }
       `;
     }
 
@@ -2012,50 +2038,42 @@ end $$;`;
             </select>
           </div>
 
-          <div class="bg-surface border border-elevated rounded-2xl overflow-hidden">
-            <div class="overflow-x-auto">
-              <table class="w-full text-xs sm:text-sm text-left">
-                <thead class="bg-base/70 text-[11px] uppercase text-muted border-b border-elevated">
-                  <tr>
-                    <th class="px-4 py-3">PO NO</th>
-                    <th class="px-4 py-3">DATE</th>
-                    <th class="px-4 py-3">SUPPLIER</th>
-                    <th class="px-4 py-3">QUALITY</th>
-                    <th class="px-4 py-3 text-right">APPROX QTY</th>
-                    <th class="px-4 py-3">STATUS</th>
-                    <th class="px-4 py-3">RECEIVED INVOICE</th>
-                    <th class="px-4 py-3 text-right">ACTIONS</th>
-                  </tr>
-                </thead>
-                <tbody class="divide-y divide-elevated/60">
-                  ${
-                    filtered.length === 0
-                      ? `<tr><td colspan="8" class="px-4 py-10 text-center text-muted">No purchase orders in queue. Click <strong>+ New PO</strong> to add an order (Supplier, Quality & Approx Qty).</td></tr>`
-                      : filtered.map((po) => `
-                          <tr class="hover:bg-elevated/30 transition">
-                            <td class="px-4 py-3 font-bold text-accent">${esc(po.po_no)}</td>
-                            <td class="px-4 py-3 text-inkSoft whitespace-nowrap">${formatDateIN(po.order_date)}</td>
-                            <td class="px-4 py-3 text-ink font-medium">${esc(po.supplier)}</td>
-                            <td class="px-4 py-3 text-inkSoft">${esc(po.quality)}</td>
-                            <td class="px-4 py-3 text-right tabular-nums text-ink">~${r3(po.approx_qty).toFixed(2)} kg</td>
-                            <td class="px-4 py-3">${statusBadge(po.status)}</td>
-                            <td class="px-4 py-3 text-inkSoft font-medium">${esc(po.received_invoice_no || '—')}</td>
-                            <td class="px-4 py-3 text-right whitespace-nowrap space-x-1.5">
-                              ${
-                                po.status === 'PENDING'
-                                  ? `<button onclick="openPurchaseModal(null, '${esc(po.id)}')" class="px-2.5 py-1 rounded-lg bg-ok/15 hover:bg-ok/25 text-ok border border-ok/35 text-xs font-semibold">Receive Bill</button>`
-                                  : ''
-                              }
-                              <button onclick="openPurchaseOrderModal('${esc(po.id)}')" class="px-2.5 py-1 rounded-lg bg-base border border-elevated hover:border-accent text-xs text-inkSoft">Edit</button>
-                              <button onclick="confirmDeletePurchaseOrder('${esc(po.id)}')" class="px-2.5 py-1 rounded-lg bg-wine/20 hover:bg-wine/35 text-[#F4B4CB] text-xs">Del</button>
-                            </td>
-                          </tr>
-                        `).join('')
-                  }
-                </tbody>
-              </table>
-            </div>
-          </div>
+          ${
+            filtered.length === 0
+              ? `<div class="bg-surface border border-elevated rounded-2xl p-10 text-center text-muted text-sm">No purchase orders in queue. Click <strong>+ New PO</strong> to add an order (Supplier, Quality & Approx Qty).</div>`
+              : `<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                  ${filtered.map((po) => `
+                    <div class="bg-surface border ${po.status === 'PENDING' ? 'border-warn/40' : 'border-elevated'} rounded-2xl p-4 flex flex-col justify-between gap-3.5 hover:border-accent/60 transition">
+                      <div class="space-y-3">
+                        <div class="flex items-start justify-between gap-2">
+                          <div>
+                            <span class="text-base font-bold text-accent">${esc(po.po_no)}</span>
+                            <p class="text-[11px] text-muted mt-0.5">${formatDateIN(po.order_date)}</p>
+                          </div>
+                          ${statusBadge(po.status)}
+                        </div>
+
+                        <div class="rounded-xl bg-base border border-elevated/80 p-3 space-y-1.5 text-xs">
+                          <div class="flex justify-between gap-2"><span class="text-muted">Supplier:</span><span class="font-semibold text-ink text-right">${esc(po.supplier)}</span></div>
+                          <div class="flex justify-between gap-2"><span class="text-muted">Quality:</span><span class="text-inkSoft text-right">${esc(po.quality)}</span></div>
+                          <div class="flex justify-between gap-2"><span class="text-muted">Approx Qty:</span><span class="font-bold text-ink tabular-nums">~${r3(po.approx_qty).toFixed(2)} kg</span></div>
+                          ${po.received_invoice_no ? `<div class="flex justify-between gap-2 pt-1 border-t border-elevated/60"><span class="text-muted">Received Inv:</span><span class="font-bold text-ok">${esc(po.received_invoice_no)}</span></div>` : ''}
+                        </div>
+                      </div>
+
+                      <div class="flex items-center justify-end gap-2 pt-2.5 border-t border-elevated/70">
+                        ${
+                          po.status === 'PENDING'
+                            ? `<button onclick="openPurchaseModal(null, '${esc(po.id)}')" class="flex-1 py-2 px-3 rounded-xl bg-ok/15 hover:bg-ok/25 text-ok border border-ok/35 text-xs font-semibold transition">Receive Bill</button>`
+                            : ''
+                        }
+                        <button onclick="openPurchaseOrderModal('${esc(po.id)}')" class="px-3 py-2 rounded-xl bg-base border border-elevated hover:border-accent text-xs text-inkSoft transition">Edit</button>
+                        <button onclick="confirmDeletePurchaseOrder('${esc(po.id)}')" class="px-3 py-2 rounded-xl bg-wine/20 hover:bg-wine/35 text-[#F4B4CB] text-xs transition">Del</button>
+                      </div>
+                    </div>
+                  `).join('')}
+                </div>`
+          }
         `;
         return;
       }
@@ -2099,61 +2117,66 @@ end $$;`;
           </select>
         </div>
 
-        <div class="bg-surface border border-elevated rounded-2xl overflow-hidden">
-          <div class="overflow-x-auto">
-            <table class="w-full text-xs sm:text-sm text-left">
-              <thead class="bg-base/70 text-[11px] uppercase text-muted border-b border-elevated">
-                <tr>
-                  <th class="px-4 py-3">INVOICE NO</th>
-                  <th class="px-4 py-3">TYPE</th>
-                  <th class="px-4 py-3">DATE</th>
-                  <th class="px-4 py-3">SUPPLIER</th>
-                  <th class="px-4 py-3">MATERIAL</th>
-                  <th class="px-4 py-3 text-right">QTY (kg)</th>
-                  <th class="px-4 py-3 text-right">RATE</th>
-                  <th class="px-4 py-3 text-right">FREIGHT</th>
-                  <th class="px-4 py-3 text-right">GST</th>
-                  <th class="px-4 py-3 text-right">FINAL BILL</th>
-                  <th class="px-4 py-3">BOOK</th>
-                  <th class="px-4 py-3 text-right">ACTIONS</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-elevated/60 tabular-nums">
-                ${
-                  filtered.length === 0
-                    ? `<tr><td colspan="12" class="px-4 py-10 text-center text-muted">No purchase bills received yet.</td></tr>`
-                    : filtered.map((p) => {
-                        const isJob = (p.purchase_type || 'IN_HOUSE') === 'JOB';
-                        const pPlace = String(p.place_tag || 'MY FACTORY').trim() || 'MY FACTORY';
-                        return `
-                          <tr class="hover:bg-elevated/30 transition">
-                            <td class="px-4 py-3">
-                              <div class="font-bold text-accent">${esc(p.invoice_no)}</div>
-                              ${pPlace !== 'MY FACTORY' ? `<div class="mt-1">${placeTagBadge(pPlace)}</div>` : ''}
-                            </td>
-                            <td class="px-4 py-3">${statusBadge(isJob ? 'JOB' : 'IN_HOUSE')}</td>
-                            <td class="px-4 py-3 text-inkSoft whitespace-nowrap">${formatDateIN(p.purchase_date)}</td>
-                            <td class="px-4 py-3 text-ink">${esc(p.supplier)}</td>
-                            <td class="px-4 py-3 text-inkSoft">${esc(p.material)}</td>
-                            <td class="px-4 py-3 text-right font-semibold text-ink">${r3(p.qty).toFixed(3)}</td>
-                            <td class="px-4 py-3 text-right text-inkSoft">${isJob ? '—' : '₹' + r2(p.purchase_rate).toFixed(2)}</td>
-                            <td class="px-4 py-3 text-right text-inkSoft">${isJob ? '—' : '₹' + r2(p.freight).toFixed(2)}</td>
-                            <td class="px-4 py-3 text-right text-inkSoft">${isJob ? '—' : '₹' + r2(p.gst_amount).toFixed(2)}</td>
-                            <td class="px-4 py-3 text-right font-bold ${isJob ? 'text-warn' : 'text-ok'}">${isJob ? 'Stock Only' : '₹' + r2(p.final_bill_value).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td>
-                            <td class="px-4 py-3">${statusBadge(p.book_status)}</td>
-                            <td class="px-4 py-3 text-right whitespace-nowrap space-x-1.5">
-                              <button onclick="openStockDetailModal('${esc(p.invoice_no)}')" class="px-2 py-1 rounded-lg bg-base border border-elevated hover:border-accent text-xs text-accent">Lot</button>
-                              <button onclick="openPurchaseModal('${esc(p.id)}')" class="px-2 py-1 rounded-lg bg-base border border-elevated hover:border-accent text-xs text-inkSoft">Edit</button>
-                              <button onclick="confirmDeletePurchase('${esc(p.id)}')" class="px-2 py-1 rounded-lg bg-wine/20 hover:bg-wine/35 text-[#F4B4CB] text-xs">Del</button>
-                            </td>
-                          </tr>
-                        `;
-                      }).join('')
-                }
-              </tbody>
-            </table>
-          </div>
-        </div>
+        ${
+          filtered.length === 0
+            ? `<div class="bg-surface border border-elevated rounded-2xl p-10 text-center text-muted text-sm">No purchase bills received yet.</div>`
+            : `<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 tabular-nums">
+                ${filtered.map((p) => {
+                  const isJob = (p.purchase_type || 'IN_HOUSE') === 'JOB';
+                  const pPlace = String(p.place_tag || 'MY FACTORY').trim() || 'MY FACTORY';
+                  return `
+                    <div class="bg-surface border ${isJob ? 'border-warn/40' : 'border-elevated'} rounded-2xl p-4 flex flex-col justify-between gap-3.5 hover:border-accent/60 transition">
+                      <div class="space-y-3">
+                        <div class="flex items-start justify-between gap-2">
+                          <div class="min-w-0">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <span class="text-base font-bold text-accent">${esc(p.invoice_no)}</span>
+                              ${statusBadge(isJob ? 'JOB' : 'IN_HOUSE')}
+                            </div>
+                            <p class="text-[11px] text-muted mt-1">${formatDateIN(p.purchase_date)} • ${esc(p.supplier)}</p>
+                          </div>
+                          ${statusBadge(p.book_status)}
+                        </div>
+
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                          <span class="text-xs font-semibold text-ink">${esc(p.material)}</span>
+                          ${pPlace !== 'MY FACTORY' ? placeTagBadge(pPlace) : ''}
+                        </div>
+
+                        <div class="rounded-xl bg-base border border-elevated/80 p-3 space-y-2 text-xs">
+                          <div class="flex items-center justify-between">
+                            <span class="text-muted">Exact Qty:</span>
+                            <span class="font-bold text-ink">${r3(p.qty).toFixed(3)} kg</span>
+                          </div>
+                          ${
+                            isJob
+                              ? `<div class="pt-1.5 border-t border-elevated/60 flex items-center justify-between">
+                                   <span class="text-muted">Billing:</span>
+                                   <span class="font-semibold text-warn">Stock Only (Job Work)</span>
+                                 </div>`
+                              : `<div class="grid grid-cols-3 gap-2 pt-2 border-t border-elevated/60 text-center">
+                                   <div><span class="text-[10px] text-muted block">RATE</span><span class="text-inkSoft">₹${r2(p.purchase_rate).toFixed(2)}</span></div>
+                                   <div><span class="text-[10px] text-muted block">FREIGHT</span><span class="text-inkSoft">₹${r2(p.freight).toFixed(2)}</span></div>
+                                   <div><span class="text-[10px] text-muted block">GST</span><span class="text-inkSoft">₹${r2(p.gst_amount).toFixed(2)}</span></div>
+                                 </div>
+                                 <div class="pt-2 border-t border-elevated/60 flex items-center justify-between">
+                                   <span class="text-muted font-semibold">Final Bill Value:</span>
+                                   <span class="text-sm font-bold text-ok">₹${r2(p.final_bill_value).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+                                 </div>`
+                          }
+                        </div>
+                      </div>
+
+                      <div class="flex items-center justify-end gap-2 pt-2.5 border-t border-elevated/70">
+                        <button onclick="openStockDetailModal('${esc(p.invoice_no)}')" class="flex-1 py-2 px-3 rounded-xl bg-base border border-elevated hover:border-accent text-xs font-semibold text-accent transition">View Stock Lot</button>
+                        <button onclick="openPurchaseModal('${esc(p.id)}')" class="px-3 py-2 rounded-xl bg-base border border-elevated hover:border-accent text-xs text-inkSoft transition">Edit</button>
+                        <button onclick="confirmDeletePurchase('${esc(p.id)}')" class="px-3 py-2 rounded-xl bg-wine/20 hover:bg-wine/35 text-[#F4B4CB] text-xs transition">Del</button>
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>`
+        }
       `;
     }
 
@@ -2174,17 +2197,19 @@ end $$;`;
     function renderOrders(header, content) {
       const q = state.filters.ordersSearch.toLowerCase();
       const st = state.filters.ordersStatus;
+      const tp = state.filters.ordersType;
       const all = getEnrichedOrders();
       const filtered = all.filter((o) => {
         if (st !== 'ALL' && o.status !== st) return false;
+        if (tp !== 'ALL' && o.order_type !== tp) return false;
         if (!q) return true;
-        return [o.order_id, o.party_name, o.quality].some((v) => String(v || '').toLowerCase().includes(q));
+        return [o.order_id, o.party_name, o.quality, o.order_type, o.running_machine_id].some((v) => String(v || '').toLowerCase().includes(q));
       });
 
       header.innerHTML = `
         <div>
           <h2 class="text-2xl font-bold text-ink tracking-tight">Sales Orders <span class="text-base font-normal text-muted">(${filtered.length})</span></h2>
-          <p class="text-sm text-muted mt-0.5">Clean customer orders — Customer, Quality, Ends (Tar) & Meter</p>
+          <p class="text-sm text-muted mt-0.5">Clean customer orders — Type (In-House / Job), Customer, Quality, Ends (Tar) & Meter</p>
         </div>
         <div class="flex flex-wrap gap-2">
           <button onclick="exportOrdersCSV()" class="px-3.5 py-2 rounded-xl bg-surface border border-elevated hover:border-accent text-xs sm:text-sm text-ink transition">Export CSV</button>
@@ -2195,64 +2220,80 @@ end $$;`;
       content.innerHTML = `
         <div class="flex flex-col sm:flex-row gap-3">
           <input type="text" value="${esc(state.filters.ordersSearch)}" oninput="state.filters.ordersSearch=this.value; render();" placeholder="Search order ID, party name, quality..." class="flex-1 px-4 py-2.5 rounded-xl bg-surface border border-elevated text-sm text-ink placeholder-muted focus:outline-none focus:border-accent" />
+          <select onchange="state.filters.ordersType=this.value; render();" class="px-3.5 py-2.5 rounded-xl bg-surface border border-elevated text-sm text-ink focus:outline-none focus:border-accent">
+            <option value="ALL" ${tp === 'ALL' ? 'selected' : ''}>All Types</option>
+            <option value="IN_HOUSE" ${tp === 'IN_HOUSE' ? 'selected' : ''}>IN-HOUSE</option>
+            <option value="JOB" ${tp === 'JOB' ? 'selected' : ''}>JOB WORK</option>
+          </select>
           <select onchange="state.filters.ordersStatus=this.value; render();" class="px-4 py-2.5 rounded-xl bg-surface border border-elevated text-sm text-ink focus:outline-none focus:border-accent">
             <option value="ALL" ${st === 'ALL' ? 'selected' : ''}>All Status</option>
             <option value="PENDING" ${st === 'PENDING' ? 'selected' : ''}>PENDING</option>
+            <option value="RUNNING" ${st === 'RUNNING' ? 'selected' : ''}>RUNNING</option>
             <option value="PRODUCING" ${st === 'PRODUCING' ? 'selected' : ''}>PRODUCING</option>
             <option value="COMPLETED" ${st === 'COMPLETED' ? 'selected' : ''}>COMPLETED</option>
           </select>
         </div>
 
-        <div class="bg-surface border border-elevated rounded-2xl overflow-hidden">
-          <div class="overflow-x-auto">
-            <table class="w-full text-xs sm:text-sm text-left">
-              <thead class="bg-base/70 text-[11px] uppercase text-muted border-b border-elevated">
-                <tr>
-                  <th class="px-4 py-3">ORDER ID</th>
-                  <th class="px-4 py-3">CUSTOMER / PARTY</th>
-                  <th class="px-4 py-3">QUALITY</th>
-                  <th class="px-4 py-3 text-right">ENDS (TAR)</th>
-                  <th class="px-4 py-3 text-right">ORD METER</th>
-                  <th class="px-4 py-3 text-right">PROD METER</th>
-                  <th class="px-4 py-3 text-right">REMAINING</th>
-                  <th class="px-4 py-3">STATUS</th>
-                  <th class="px-4 py-3 text-right">ACTIONS</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-elevated/60 tabular-nums">
-                ${
-                  filtered.length === 0
-                    ? `<tr><td colspan="9" class="px-4 py-10 text-center text-muted">No sales orders yet. Click <strong>+ Add Sales Order</strong> to create one.</td></tr>`
-                    : filtered.map((o) => `
-                        <tr class="hover:bg-elevated/30 transition">
-                          <td class="px-4 py-3 font-bold text-accent">${esc(o.order_id)}</td>
-                          <td class="px-4 py-3 font-medium text-ink">${esc(o.party_name)}</td>
-                          <td class="px-4 py-3 text-inkSoft">${esc(o.quality)}</td>
-                          <td class="px-4 py-3 text-right text-ink">${r2(o.tar)}</td>
-                          <td class="px-4 py-3 text-right font-semibold text-ink">${r2(o.ord_meter)} m</td>
-                          <td class="px-4 py-3 text-right text-ok font-semibold">${r2(o.prod_meter)} m</td>
-                          <td class="px-4 py-3 text-right text-inkSoft">${r2(o.remaining_meter)} m</td>
-                          <td class="px-4 py-3">${statusBadge(o.status)}</td>
-                          <td class="px-4 py-3 text-right whitespace-nowrap space-x-1.5">
-                            <button onclick="openProductionModal(null, '', '${esc(o.order_id)}')" class="px-2.5 py-1 rounded-lg bg-accent/20 hover:bg-accent/30 text-accent border border-accent/40 text-xs font-semibold">Put in Production</button>
-                            <button onclick="openOrderModal('${esc(o.id)}')" class="px-2.5 py-1 rounded-lg bg-base border border-elevated hover:border-accent text-xs text-inkSoft">Edit</button>
-                            <button onclick="confirmDeleteOrder('${esc(o.id)}')" class="px-2.5 py-1 rounded-lg bg-wine/20 hover:bg-wine/35 text-[#F4B4CB] text-xs">Del</button>
-                          </td>
-                        </tr>
-                      `).join('')
-                }
-              </tbody>
-            </table>
-          </div>
-        </div>
+        ${
+          filtered.length === 0
+            ? `<div class="bg-surface border border-elevated rounded-2xl p-10 text-center text-muted text-sm">No sales orders yet. Click <strong>+ Add Sales Order</strong> to create one.</div>`
+            : `<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 tabular-nums">
+                ${filtered.map((o) => {
+                  // Hide Edit once a Sales Order enters RUNNING status (or has started production / completed)
+                  const canEditOrder = o.status === 'PENDING' && o.beam_count === 0;
+                  const canPutInProd = o.status !== 'RUNNING' && o.status !== 'COMPLETED';
+                  return `
+                    <div class="bg-surface border ${o.status === 'RUNNING' ? 'border-ok/45' : o.status === 'COMPLETED' ? 'border-ok/25' : 'border-elevated'} rounded-2xl p-4 flex flex-col justify-between gap-3.5 hover:border-accent/60 transition">
+                      <div class="space-y-3">
+                        <div class="flex items-start justify-between gap-2">
+                          <div class="min-w-0">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <span class="text-base font-bold text-accent">${esc(o.order_id)}</span>
+                              ${statusBadge(o.order_type === 'JOB' ? 'JOB' : 'IN_HOUSE')}
+                            </div>
+                            <h3 class="text-sm font-bold text-ink mt-1 truncate">${esc(o.party_name)}</h3>
+                            <p class="text-xs text-inkSoft truncate">${esc(o.quality)}</p>
+                          </div>
+                          <div class="flex flex-col items-end gap-1 shrink-0">
+                            ${statusBadge(o.status)}
+                            ${o.is_running ? `<span class="text-[10px] text-ok font-semibold">On ${esc(o.running_machine_id)} (#${esc(o.running_beam_no)})</span>` : ''}
+                          </div>
+                        </div>
+
+                        <div class="grid grid-cols-4 gap-2 rounded-xl bg-base border border-elevated/80 p-3 text-center">
+                          <div><span class="text-[10px] text-muted block">ENDS</span><span class="text-xs font-bold text-ink">${r2(o.tar)}</span></div>
+                          <div><span class="text-[10px] text-muted block">ORD m</span><span class="text-xs font-bold text-ink">${r2(o.ord_meter)}</span></div>
+                          <div><span class="text-[10px] text-muted block">PROD m</span><span class="text-xs font-bold text-ok">${r2(o.prod_meter)}</span></div>
+                          <div><span class="text-[10px] text-muted block">REM m</span><span class="text-xs font-semibold text-inkSoft">${r2(o.remaining_meter)}</span></div>
+                        </div>
+                      </div>
+
+                      <div class="flex items-center justify-end gap-2 pt-2.5 border-t border-elevated/70">
+                        ${
+                          canPutInProd
+                            ? `<button onclick="openProductionModal(null, '', '${esc(o.order_id)}')" class="flex-1 py-2 px-3 rounded-xl bg-accent/20 hover:bg-accent/30 text-accent border border-accent/40 text-xs font-semibold transition">Put in Production</button>`
+                            : `<span class="flex-1 text-[11px] text-muted">${o.status === 'RUNNING' ? 'Locked while Running' : 'Order Completed'}</span>`
+                        }
+                        ${
+                          canEditOrder
+                            ? `<button onclick="openOrderModal('${esc(o.id)}')" class="px-3 py-2 rounded-xl bg-base border border-elevated hover:border-accent text-xs text-inkSoft transition">Edit</button>`
+                            : ''
+                        }
+                        <button onclick="confirmDeleteOrder('${esc(o.id)}')" class="px-3 py-2 rounded-xl bg-wine/20 hover:bg-wine/35 text-[#F4B4CB] text-xs transition">Del</button>
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>`
+        }
       `;
     }
 
     function exportOrdersCSV() {
       const rows = getEnrichedOrders().map((o) => [
-        o.order_id, o.party_name, o.quality, o.tar, o.ord_meter, o.prod_meter, o.remaining_meter, o.status,
+        o.order_id, o.order_type, o.party_name, o.quality, o.tar, o.ord_meter, o.prod_meter, o.remaining_meter, o.status, o.running_machine_id || '',
       ]);
-      downloadCSV('sales_orders', ['ORDER ID', 'PARTY NAME', 'QUALITY', 'ENDS (TAR)', 'ORD METER', 'PROD METER', 'REMAINING METER', 'STATUS'], rows);
+      downloadCSV('sales_orders', ['ORDER ID', 'TYPE', 'PARTY NAME', 'QUALITY', 'ENDS (TAR)', 'ORD METER', 'PROD METER', 'REMAINING METER', 'STATUS', 'RUNNING MACHINE'], rows);
     }
 
     // ==================== MODULE 6: PRODUCTION HISTORY ====================
@@ -2260,14 +2301,16 @@ end $$;`;
       const q = state.filters.prodSearch.toLowerCase();
       const mFilter = state.filters.prodMachine;
       const bkFilter = state.filters.prodBook;
+      const tpFilter = state.filters.prodType;
       const all = getEnrichedBeams();
 
       const filtered = all.filter((b) => {
         if (mFilter !== 'ALL' && b.machine_id !== mFilter) return false;
         if (bkFilter !== 'ALL' && b.book_status !== bkFilter) return false;
+        if (tpFilter !== 'ALL' && b.order_type !== tpFilter) return false;
         if (!q) return true;
         const invs = b.usages.map((u) => u.invoice_no).join(' ');
-        return [b.beam_no, b.machine_id, b.order_id, b.party_name, b.quality, invs].some((v) =>
+        return [b.beam_no, b.machine_id, b.order_id, b.order_type, b.party_name, b.quality, invs].some((v) =>
           String(v || '').toLowerCase().includes(q)
         );
       });
@@ -2279,7 +2322,7 @@ end $$;`;
       header.innerHTML = `
         <div>
           <h2 class="text-2xl font-bold text-ink tracking-tight">Production History <span class="text-base font-normal text-muted">(${filtered.length} beams)</span></h2>
-          <p class="text-sm text-muted mt-0.5">Multi-yarn beam tracking — Prod Denier drives stock, Sales Denier drives billing qty (hidden for Job yarn)</p>
+          <p class="text-sm text-muted mt-0.5">Multi-yarn beam tracking — records Sales Order Type (In-House / Job), Prod Denier & Sales Denier</p>
         </div>
         <div class="flex flex-wrap gap-2">
           <button onclick="exportProductionCSV()" class="px-3.5 py-2 rounded-xl bg-surface border border-elevated hover:border-accent text-xs sm:text-sm text-ink transition">Export CSV</button>
@@ -2296,6 +2339,11 @@ end $$;`;
 
         <div class="flex flex-col sm:flex-row gap-3">
           <input type="text" value="${esc(state.filters.prodSearch)}" oninput="state.filters.prodSearch=this.value; render();" placeholder="Search beam no, machine, order, party, yarn invoice..." class="flex-1 px-4 py-2.5 rounded-xl bg-surface border border-elevated text-sm text-ink placeholder-muted focus:outline-none focus:border-accent" />
+          <select onchange="state.filters.prodType=this.value; render();" class="px-3.5 py-2.5 rounded-xl bg-surface border border-elevated text-sm text-ink focus:outline-none focus:border-accent">
+            <option value="ALL" ${tpFilter === 'ALL' ? 'selected' : ''}>All Types</option>
+            <option value="IN_HOUSE" ${tpFilter === 'IN_HOUSE' ? 'selected' : ''}>IN-HOUSE</option>
+            <option value="JOB" ${tpFilter === 'JOB' ? 'selected' : ''}>JOB WORK</option>
+          </select>
           <select onchange="state.filters.prodMachine=this.value; render();" class="px-3.5 py-2.5 rounded-xl bg-surface border border-elevated text-sm text-ink focus:outline-none focus:border-accent">
             <option value="ALL">All Machines</option>
             ${state.db.machines.map((m) => `<option value="${esc(m.machine_id)}" ${mFilter === m.machine_id ? 'selected' : ''}>${esc(m.machine_id)} — ${esc(m.name_m)}</option>`).join('')}
@@ -2307,81 +2355,74 @@ end $$;`;
           </select>
         </div>
 
-        <div class="bg-surface border border-elevated rounded-2xl overflow-hidden">
-          <div class="overflow-x-auto">
-            <table class="w-full text-xs sm:text-sm text-left">
-              <thead class="bg-base/70 text-[11px] uppercase text-muted border-b border-elevated">
-                <tr>
-                  <th class="px-4 py-3">BEAM NO</th>
-                  <th class="px-4 py-3">MACHINE</th>
-                  <th class="px-4 py-3">ORDER / PARTY</th>
-                  <th class="px-4 py-3">YARN INVOICES</th>
-                  <th class="px-4 py-3 text-right">METER</th>
-                  <th class="px-4 py-3 text-right">TAR / PANNA</th>
-                  <th class="px-4 py-3 text-right">PROD QTY</th>
-                  <th class="px-4 py-3 text-right">BILLING QTY</th>
-                  <th class="px-4 py-3">STATUS</th>
-                  <th class="px-4 py-3">DATE COMP.</th>
-                  <th class="px-4 py-3 text-right">ACTIONS</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-elevated/60 tabular-nums">
-                ${
-                  filtered.length === 0
-                    ? `<tr><td colspan="11" class="px-4 py-10 text-center text-muted">No production beams recorded yet. Click <strong>+ Add Production Beam</strong> to start.</td></tr>`
-                    : filtered.map((b) => `
-                        <tr onclick="openProductionDetailModal('${esc(b.id)}')" class="hover:bg-elevated/30 cursor-pointer transition">
-                          <td class="px-4 py-3 font-bold text-accent">#${esc(b.beam_no)}</td>
-                          <td class="px-4 py-3 font-medium text-ink">${esc(b.machine_id)}</td>
-                          <td class="px-4 py-3">
-                            <div class="font-medium text-ink">${esc(b.party_name)}</div>
-                            <div class="text-[11px] text-muted">${esc(b.order_id)} • ${esc(b.quality)}</div>
-                          </td>
-                          <td class="px-4 py-3">
-                            <div class="flex flex-wrap gap-1">
-                              ${b.usages.map((u) => `
-                                <span class="px-2 py-0.5 rounded-md text-[11px] font-medium border ${
-                                  u.purchase_type === 'JOB'
-                                    ? 'bg-warn/15 text-warn border-warn/40'
-                                    : 'bg-base text-inkSoft border-elevated'
-                                }">${esc(u.invoice_no)} (${u.used_qty.toFixed(2)}kg)</span>
-                              `).join('')}
-                            </div>
-                          </td>
-                          <td class="px-4 py-3 text-right font-semibold text-ink">${r2(b.meter)} m</td>
-                          <td class="px-4 py-3 text-right text-inkSoft">${r2(b.tar)} / ${b.panno ? r2(b.panno) : '—'}</td>
-                          <td class="px-4 py-3 text-right font-bold text-accent">${b.total_used_qty.toFixed(3)} kg</td>
-                          <td class="px-4 py-3 text-right font-semibold ${b.is_job_beam ? 'text-warn' : 'text-ok'}">${b.is_job_beam ? 'JOB' : (b.total_billing_qty > 0 ? b.total_billing_qty.toFixed(3) + ' kg' : '—')}</td>
-                          <td class="px-4 py-3">
-                            <div class="flex flex-col gap-1 items-start">
-                              ${statusBadge(b.run_status)}
-                              <span class="text-[10px] text-muted">${esc(b.book_status)}</span>
-                            </div>
-                          </td>
-                          <td class="px-4 py-3 text-inkSoft whitespace-nowrap">${formatDateIN(b.date_complete)}</td>
-                          <td class="px-4 py-3 text-right whitespace-nowrap space-x-1.5" onclick="event.stopPropagation()">
-                            <button onclick="openProductionModal('${esc(b.id)}')" class="px-2.5 py-1 rounded-lg bg-base border border-elevated hover:border-accent text-xs text-inkSoft">Edit</button>
-                            <button onclick="confirmDeleteBeam('${esc(b.id)}')" class="px-2.5 py-1 rounded-lg bg-wine/20 hover:bg-wine/35 text-[#F4B4CB] text-xs">Del</button>
-                          </td>
-                        </tr>
-                      `).join('')
-                }
-              </tbody>
-            </table>
-          </div>
-        </div>
+        ${
+          filtered.length === 0
+            ? `<div class="bg-surface border border-elevated rounded-2xl p-10 text-center text-muted text-sm">No production beams recorded yet. Click <strong>+ Add Production Beam</strong> to start.</div>`
+            : `<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 tabular-nums">
+                ${filtered.map((b) => `
+                  <div onclick="openProductionDetailModal('${esc(b.id)}')" class="bg-surface border ${b.run_status === 'RUNNING' ? 'border-ok/45' : 'border-elevated'} hover:border-accent rounded-2xl p-4 cursor-pointer flex flex-col justify-between gap-3.5 transition">
+                    <div class="space-y-3">
+                      <div class="flex items-start justify-between gap-2">
+                        <div class="min-w-0">
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <span class="text-base font-bold text-accent">#${esc(b.beam_no)}</span>
+                            <span class="px-2 py-0.5 rounded-md bg-base border border-elevated text-[11px] font-bold text-ink">${esc(b.machine_id)}</span>
+                            ${statusBadge(b.order_type === 'JOB' ? 'JOB' : 'IN_HOUSE')}
+                          </div>
+                          <h3 class="text-sm font-bold text-ink mt-1 truncate">${esc(b.party_name)}</h3>
+                          <p class="text-[11px] text-muted truncate">${esc(b.order_id)} • ${esc(b.quality)}</p>
+                        </div>
+                        <div class="flex flex-col items-end gap-1 shrink-0">
+                          ${statusBadge(b.run_status)}
+                          <span class="text-[10px] text-muted">${esc(b.book_status)}</span>
+                        </div>
+                      </div>
+
+                      <div class="grid grid-cols-3 gap-2 rounded-xl bg-base border border-elevated/80 p-3 text-center">
+                        <div><span class="text-[10px] text-muted block">METER</span><span class="text-xs font-bold text-ink">${r2(b.meter)} m</span></div>
+                        <div><span class="text-[10px] text-muted block">TAR / PANNA</span><span class="text-xs font-semibold text-inkSoft">${r2(b.tar)} / ${b.panno ? r2(b.panno) : '—'}</span></div>
+                        <div><span class="text-[10px] text-muted block">COMPLETED</span><span class="text-xs font-semibold text-inkSoft">${formatDateIN(b.date_complete)}</span></div>
+                      </div>
+
+                      <div class="flex flex-wrap gap-1.5">
+                        ${b.usages.map((u) => `
+                          <span class="px-2 py-0.5 rounded-md text-[11px] font-medium border ${
+                            u.purchase_type === 'JOB'
+                              ? 'bg-warn/15 text-warn border-warn/40'
+                              : 'bg-base text-inkSoft border-elevated'
+                          }">${esc(u.invoice_no)} (${u.used_qty.toFixed(2)}kg)</span>
+                        `).join('')}
+                      </div>
+
+                      <div class="flex items-center justify-between text-xs pt-1">
+                        <span>Prod Qty: <strong class="text-accent">${b.total_used_qty.toFixed(3)} kg</strong></span>
+                        <span>Billing: <strong class="${b.is_job_beam ? 'text-warn' : 'text-ok'}">${b.is_job_beam ? 'JOB' : (b.total_billing_qty > 0 ? b.total_billing_qty.toFixed(3) + ' kg' : '—')}</strong></span>
+                      </div>
+                    </div>
+
+                    <div class="flex items-center justify-end gap-2 pt-2.5 border-t border-elevated/70" onclick="event.stopPropagation()">
+                      <button onclick="openProductionDetailModal('${esc(b.id)}')" class="flex-1 py-2 px-3 rounded-xl bg-base border border-elevated hover:border-accent text-xs font-semibold text-accent transition">Details</button>
+                      <button onclick="openProductionModal('${esc(b.id)}')" class="px-3 py-2 rounded-xl bg-base border border-elevated hover:border-accent text-xs text-inkSoft transition">Edit</button>
+                      <button onclick="confirmDeleteBeam('${esc(b.id)}')" class="px-3 py-2 rounded-xl bg-wine/20 hover:bg-wine/35 text-[#F4B4CB] text-xs transition">Del</button>
+                    </div>
+                  </div>
+                `).join('')}
+              </div>`
+        }
       `;
     }
 
     function openProductionDetailModal(beamId) {
       const b = getEnrichedBeams().find((x) => x.id === beamId);
       if (!b) return;
+      const isOrderJob = b.order_type === 'JOB';
       openModal(`
         <div class="p-6 space-y-5 max-h-[88vh] overflow-y-auto">
           <div class="flex items-center justify-between border-b border-elevated pb-3">
             <div>
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center gap-2">
                 <h3 class="text-lg font-bold text-ink">Beam #${esc(b.beam_no)}</h3>
+                ${statusBadge(isOrderJob ? 'JOB' : 'IN_HOUSE')}
                 ${statusBadge(b.run_status)}
                 ${statusBadge(b.book_status)}
               </div>
@@ -2397,35 +2438,33 @@ end $$;`;
             <div class="rounded-xl bg-base border border-elevated p-3"><p class="text-[10px] text-muted uppercase">Date Complete</p><p class="text-sm font-bold text-ink mt-1">${formatDateIN(b.date_complete)}</p></div>
           </div>
 
-          <div class="space-y-2">
+          <div class="space-y-2.5">
             <h4 class="text-xs font-bold text-ink uppercase tracking-wider">Yarn Invoices Used (${b.usages.length})</h4>
-            <div class="overflow-x-auto rounded-xl border border-elevated">
-              <table class="w-full text-xs text-left">
-                <thead class="bg-base text-muted uppercase">
-                  <tr>
-                    <th class="px-3 py-2">INVOICE</th>
-                    <th class="px-3 py-2">TYPE</th>
-                    <th class="px-3 py-2 text-right">ENDS</th>
-                    <th class="px-3 py-2 text-right">PROD DEN</th>
-                    <th class="px-3 py-2 text-right">PROD QTY</th>
-                    <th class="px-3 py-2 text-right">SALES DEN</th>
-                    <th class="px-3 py-2 text-right">BILLING QTY</th>
-                  </tr>
-                </thead>
-                <tbody class="divide-y divide-elevated/60 tabular-nums">
-                  ${b.usages.map((u) => `
-                    <tr>
-                      <td class="px-3 py-2 font-bold text-accent">${esc(u.invoice_no)}</td>
-                      <td class="px-3 py-2">${statusBadge(u.purchase_type === 'JOB' ? 'JOB' : 'IN_HOUSE')}</td>
-                      <td class="px-3 py-2 text-right text-ink">${r2(u.tar)}</td>
-                      <td class="px-3 py-2 text-right text-inkSoft">${r2(u.denier)}</td>
-                      <td class="px-3 py-2 text-right font-bold text-accent">${u.used_qty.toFixed(3)} kg</td>
-                      <td class="px-3 py-2 text-right text-inkSoft">${u.purchase_type === 'JOB' ? '—' : (u.sales_denier || '—')}</td>
-                      <td class="px-3 py-2 text-right font-semibold ${u.purchase_type === 'JOB' ? 'text-warn' : 'text-ok'}">${u.purchase_type === 'JOB' ? 'JOB' : (u.billing_qty > 0 ? u.billing_qty.toFixed(3) + ' kg' : '—')}</td>
-                    </tr>
-                  `).join('')}
-                </tbody>
-              </table>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 tabular-nums">
+              ${b.usages.map((u) => {
+                const rowJob = isOrderJob || u.purchase_type === 'JOB';
+                return `
+                  <div class="rounded-xl bg-base border ${rowJob ? 'border-warn/40' : 'border-elevated'} p-3.5 space-y-2 text-xs">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="font-bold text-accent">${esc(u.invoice_no)}</span>
+                      ${statusBadge(u.purchase_type === 'JOB' ? 'JOB' : 'IN_HOUSE')}
+                    </div>
+                    <div class="grid grid-cols-3 gap-2 pt-2 border-t border-elevated/60 text-center">
+                      <div><span class="text-[10px] text-muted block">ENDS</span><span class="font-semibold text-ink">${r2(u.tar)}</span></div>
+                      <div><span class="text-[10px] text-muted block">PROD DEN</span><span class="text-inkSoft">${r2(u.denier)}</span></div>
+                      <div><span class="text-[10px] text-accent block">PROD QTY</span><span class="font-bold text-accent">${u.used_qty.toFixed(3)} kg</span></div>
+                    </div>
+                    ${
+                      rowJob
+                        ? `<div class="pt-1.5 border-t border-elevated/60 text-[11px] font-semibold text-warn text-center">JOB WORK — No Billing</div>`
+                        : `<div class="pt-1.5 border-t border-elevated/60 flex items-center justify-between text-[11px]">
+                             <span class="text-muted">Sales Den: <strong class="text-inkSoft">${u.sales_denier || '—'}</strong></span>
+                             <span class="text-muted">Billing Qty: <strong class="text-ok">${u.billing_qty > 0 ? u.billing_qty.toFixed(3) + ' kg' : '—'}</strong></span>
+                           </div>`
+                    }
+                  </div>
+                `;
+              }).join('')}
             </div>
           </div>
 
@@ -2440,17 +2479,19 @@ end $$;`;
     function exportProductionCSV() {
       const rows = [];
       getEnrichedBeams().forEach((b) => {
+        const isOrderJob = b.order_type === 'JOB';
         b.usages.forEach((u) => {
+          const rowJob = isOrderJob || u.purchase_type === 'JOB';
           rows.push([
-            b.beam_no, b.machine_id, b.order_id, b.party_name, b.quality, u.invoice_no, u.purchase_type,
+            b.beam_no, b.order_type, b.machine_id, b.order_id, b.party_name, b.quality, u.invoice_no, u.purchase_type,
             b.meter, u.tar, b.panno, u.denier, u.used_qty,
-            u.purchase_type === 'JOB' ? '' : u.sales_denier,
-            u.purchase_type === 'JOB' ? '' : u.billing_qty,
+            rowJob ? '' : u.sales_denier,
+            rowJob ? '' : u.billing_qty,
             b.run_status, b.book_status, formatDateIN(b.date_complete),
           ]);
         });
       });
-      downloadCSV('production_history', ['BEAM NO', 'MACHINE ID', 'ORDER ID', 'PARTY', 'QUALITY', 'YARN INVOICE', 'TYPE', 'METER', 'ENDS (TAR)', 'PANNA', 'PROD DENIER', 'PROD QTY', 'SALES DENIER', 'BILLING QTY', 'RUN STATUS', 'BOOK STATUS', 'DATE COMPLETE'], rows);
+      downloadCSV('production_history', ['BEAM NO', 'ORDER TYPE', 'MACHINE ID', 'ORDER ID', 'PARTY', 'QUALITY', 'YARN INVOICE', 'YARN TYPE', 'METER', 'ENDS (TAR)', 'PANNA', 'PROD DENIER', 'PROD QTY', 'SALES DENIER', 'BILLING QTY', 'RUN STATUS', 'BOOK STATUS', 'DATE COMPLETE'], rows);
     }
 
     // ==================== MODULE 7: SCRAP ====================
@@ -2495,43 +2536,36 @@ end $$;`;
           </select>
         </div>
 
-        <div class="bg-surface border border-elevated rounded-2xl overflow-hidden">
-          <div class="overflow-x-auto">
-            <table class="w-full text-xs sm:text-sm text-left">
-              <thead class="bg-base/70 text-[11px] uppercase text-muted border-b border-elevated">
-                <tr>
-                  <th class="px-4 py-3">INVOICE NO</th>
-                  <th class="px-4 py-3">DATE</th>
-                  <th class="px-4 py-3">QUALITY</th>
-                  <th class="px-4 py-3">SUPPLIER</th>
-                  <th class="px-4 py-3 text-right">SCRAP QTY (kg)</th>
-                  <th class="px-4 py-3">STATUS</th>
-                  <th class="px-4 py-3 text-right">ACTIONS</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-elevated/60 tabular-nums">
-                ${
-                  filtered.length === 0
-                    ? `<tr><td colspan="7" class="px-4 py-10 text-center text-muted">No scrap records yet.</td></tr>`
-                    : filtered.map((s) => `
-                        <tr class="hover:bg-elevated/30 transition">
-                          <td class="px-4 py-3 font-bold text-accent">${esc(s.invoice_no)}</td>
-                          <td class="px-4 py-3 text-inkSoft whitespace-nowrap">${formatDateIN(s.scrap_date)}</td>
-                          <td class="px-4 py-3 text-ink">${esc(s.quality)}</td>
-                          <td class="px-4 py-3 text-inkSoft">${esc(s.supplier)}</td>
-                          <td class="px-4 py-3 text-right font-bold text-[#F4B4CB]">${s.qty.toFixed(3)}</td>
-                          <td class="px-4 py-3">${statusBadge(s.status)}</td>
-                          <td class="px-4 py-3 text-right whitespace-nowrap space-x-1.5">
-                            <button onclick="openScrapModal('${esc(s.id)}')" class="px-2.5 py-1 rounded-lg bg-base border border-elevated hover:border-accent text-xs text-inkSoft">Edit</button>
-                            <button onclick="confirmDeleteScrap('${esc(s.id)}')" class="px-2.5 py-1 rounded-lg bg-wine/20 hover:bg-wine/35 text-[#F4B4CB] text-xs">Del</button>
-                          </td>
-                        </tr>
-                      `).join('')
-                }
-              </tbody>
-            </table>
-          </div>
-        </div>
+        ${
+          filtered.length === 0
+            ? `<div class="bg-surface border border-elevated rounded-2xl p-10 text-center text-muted text-sm">No scrap records yet.</div>`
+            : `<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 tabular-nums">
+                ${filtered.map((s) => `
+                  <div class="bg-surface border border-wine/40 rounded-2xl p-4 flex flex-col justify-between gap-3.5 hover:border-accent/60 transition">
+                    <div class="space-y-3">
+                      <div class="flex items-start justify-between gap-2">
+                        <div>
+                          <span class="text-base font-bold text-accent">${esc(s.invoice_no)}</span>
+                          <p class="text-[11px] text-muted mt-0.5">${formatDateIN(s.scrap_date)}</p>
+                        </div>
+                        ${statusBadge(s.status)}
+                      </div>
+
+                      <div class="rounded-xl bg-base border border-elevated/80 p-3 space-y-1.5 text-xs">
+                        <div class="flex justify-between gap-2"><span class="text-muted">Quality:</span><span class="font-semibold text-ink text-right">${esc(s.quality)}</span></div>
+                        <div class="flex justify-between gap-2"><span class="text-muted">Supplier:</span><span class="text-inkSoft text-right">${esc(s.supplier)}</span></div>
+                        <div class="flex justify-between gap-2 pt-1.5 border-t border-elevated/60"><span class="text-muted">Scrap Qty:</span><span class="text-sm font-bold text-[#F4B4CB]">${s.qty.toFixed(3)} kg</span></div>
+                      </div>
+                    </div>
+
+                    <div class="flex items-center justify-end gap-2 pt-2.5 border-t border-elevated/70">
+                      <button onclick="openScrapModal('${esc(s.id)}')" class="flex-1 py-2 px-3 rounded-xl bg-base border border-elevated hover:border-accent text-xs text-inkSoft transition">Edit</button>
+                      <button onclick="confirmDeleteScrap('${esc(s.id)}')" class="px-3 py-2 rounded-xl bg-wine/20 hover:bg-wine/35 text-[#F4B4CB] text-xs transition">Del</button>
+                    </div>
+                  </div>
+                `).join('')}
+              </div>`
+        }
       `;
     }
 
@@ -2596,45 +2630,40 @@ end $$;`;
 
         bodyHTML = `
           <input type="text" value="${esc(state.mastersSearch)}" oninput="state.mastersSearch=this.value; render();" placeholder="Search ${label.toLowerCase()} name, phone, address..." class="w-full px-4 py-2.5 rounded-xl bg-surface border border-elevated text-sm text-ink placeholder-muted focus:outline-none focus:border-accent" />
-          <div class="bg-surface border border-elevated rounded-2xl overflow-hidden">
-            <div class="overflow-x-auto">
-              <table class="w-full text-xs sm:text-sm text-left">
-                <thead class="bg-base/70 text-[11px] uppercase text-muted border-b border-elevated">
-                  <tr>
-                    <th class="px-4 py-3">NAME</th>
-                    <th class="px-4 py-3">CONTACT / WHATSAPP</th>
-                    <th class="px-4 py-3">ADDRESS</th>
-                    <th class="px-4 py-3 text-right">ACTIONS</th>
-                  </tr>
-                </thead>
-                <tbody class="divide-y divide-elevated/60">
-                  ${
-                    rows.length === 0
-                      ? `<tr><td colspan="4" class="px-4 py-10 text-center text-muted">No ${label.toLowerCase()} records yet.</td></tr>`
-                      : rows.map((r) => {
-                          const wa = buildWhatsAppLink(r.contact_no);
-                          return `
-                            <tr class="hover:bg-elevated/30 transition">
-                              <td class="px-4 py-3 font-bold text-ink">${sub === 'places' ? '📍 ' : ''}${esc(r.name)}</td>
-                              <td class="px-4 py-3 whitespace-nowrap">
-                                <div class="flex items-center gap-2">
-                                  <span class="text-inkSoft tabular-nums">${esc(r.contact_no || '—')}</span>
-                                  ${wa ? `<a href="${wa}" target="_blank" rel="noopener" class="px-2 py-0.5 rounded-md bg-ok/15 text-ok border border-ok/40 text-[11px] font-semibold hover:bg-ok/25">WhatsApp</a>` : ''}
-                                </div>
-                              </td>
-                              <td class="px-4 py-3 text-inkSoft max-w-md">${esc(r.address || '—')}</td>
-                              <td class="px-4 py-3 text-right whitespace-nowrap space-x-1.5">
-                                <button onclick="${openFn}('${esc(r.id)}')" class="px-2.5 py-1 rounded-lg bg-base border border-elevated hover:border-accent text-xs text-inkSoft">Edit</button>
-                                <button onclick="confirmDeleteMasterItem('${tableKey}', '${esc(r.id)}', '${esc(r.name)}')" class="px-2.5 py-1 rounded-lg bg-wine/20 hover:bg-wine/35 text-[#F4B4CB] text-xs">Del</button>
-                              </td>
-                            </tr>
-                          `;
-                        }).join('')
-                  }
-                </tbody>
-              </table>
-            </div>
-          </div>
+          ${
+            rows.length === 0
+              ? `<div class="bg-surface border border-elevated rounded-2xl p-10 text-center text-muted text-sm">No ${label.toLowerCase()} records yet.</div>`
+              : `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  ${rows.map((r) => {
+                    const wa = buildWhatsAppLink(r.contact_no);
+                    return `
+                      <div class="bg-surface border border-elevated rounded-2xl p-4 flex flex-col justify-between gap-3.5 hover:border-accent/60 transition">
+                        <div class="space-y-2.5">
+                          <div class="flex items-start justify-between gap-2">
+                            <h4 class="font-bold text-ink text-sm">${sub === 'places' ? '📍 ' : ''}${esc(r.name)}</h4>
+                            ${wa ? `<a href="${wa}" target="_blank" rel="noopener" class="px-2.5 py-0.5 rounded-full bg-ok/15 text-ok border border-ok/40 text-[11px] font-semibold hover:bg-ok/25 shrink-0">WhatsApp</a>` : ''}
+                          </div>
+                          <div class="rounded-xl bg-base border border-elevated/80 p-3 space-y-1.5 text-xs">
+                            <div class="flex items-center justify-between gap-2">
+                              <span class="text-muted">Contact:</span>
+                              <span class="text-ink font-medium tabular-nums">${esc(r.contact_no || '—')}</span>
+                            </div>
+                            <div class="pt-1.5 border-t border-elevated/60">
+                              <span class="text-muted block text-[10px] uppercase mb-0.5">Address</span>
+                              <p class="text-inkSoft leading-relaxed">${esc(r.address || '—')}</p>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div class="flex items-center justify-end gap-2 pt-2.5 border-t border-elevated/70">
+                          <button onclick="${openFn}('${esc(r.id)}')" class="flex-1 py-2 px-3 rounded-xl bg-base border border-elevated hover:border-accent text-xs text-inkSoft transition">Edit</button>
+                          <button onclick="confirmDeleteMasterItem('${tableKey}', '${esc(r.id)}', '${esc(r.name)}')" class="px-3 py-2 rounded-xl bg-wine/20 hover:bg-wine/35 text-[#F4B4CB] text-xs transition">Del</button>
+                        </div>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>`
+          }
         `;
       } else if (sub === 'qualities') {
         const gFilter = state.mastersGroupFilter;
@@ -2653,37 +2682,27 @@ end $$;`;
               ${groups.map((g) => `<option value="${esc(g)}" ${gFilter === g ? 'selected' : ''}>${esc(g)}</option>`).join('')}
             </select>
           </div>
-          <div class="bg-surface border border-elevated rounded-2xl overflow-hidden">
-            <div class="overflow-x-auto">
-              <table class="w-full text-xs sm:text-sm text-left">
-                <thead class="bg-base/70 text-[11px] uppercase text-muted border-b border-elevated">
-                  <tr>
-                    <th class="px-4 py-3">QUALITY GROUP</th>
-                    <th class="px-4 py-3">YARN NAME</th>
-                    <th class="px-4 py-3">SHADE NO</th>
-                    <th class="px-4 py-3 text-right">ACTIONS</th>
-                  </tr>
-                </thead>
-                <tbody class="divide-y divide-elevated/60">
-                  ${
-                    rows.length === 0
-                      ? `<tr><td colspan="4" class="px-4 py-10 text-center text-muted">No yarn qualities yet.</td></tr>`
-                      : rows.map((r) => `
-                          <tr class="hover:bg-elevated/30 transition">
-                            <td class="px-4 py-3"><span class="px-2.5 py-0.5 rounded-full bg-accent/15 text-accent border border-accent/35 text-xs font-semibold">${esc(r.group_name || 'UNGROUPED')}</span></td>
-                            <td class="px-4 py-3 font-bold text-ink">${esc(r.name)}</td>
-                            <td class="px-4 py-3 text-inkSoft font-mono">${esc(r.shade_no || '—')}</td>
-                            <td class="px-4 py-3 text-right whitespace-nowrap space-x-1.5">
-                              <button onclick="openQualityModal('${esc(r.id)}')" class="px-2.5 py-1 rounded-lg bg-base border border-elevated hover:border-accent text-xs text-inkSoft">Edit</button>
-                              <button onclick="confirmDeleteMasterItem('qualities', '${esc(r.id)}', '${esc(r.name)}')" class="px-2.5 py-1 rounded-lg bg-wine/20 hover:bg-wine/35 text-[#F4B4CB] text-xs">Del</button>
-                            </td>
-                          </tr>
-                        `).join('')
-                  }
-                </tbody>
-              </table>
-            </div>
-          </div>
+          ${
+            rows.length === 0
+              ? `<div class="bg-surface border border-elevated rounded-2xl p-10 text-center text-muted text-sm">No yarn qualities yet.</div>`
+              : `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  ${rows.map((r) => `
+                    <div class="bg-surface border border-elevated rounded-2xl p-4 flex flex-col justify-between gap-3 hover:border-accent/60 transition">
+                      <div class="space-y-2">
+                        <div class="flex items-start justify-between gap-2">
+                          <span class="px-2.5 py-0.5 rounded-full bg-accent/15 text-accent border border-accent/35 text-[11px] font-semibold">${esc(r.group_name || 'UNGROUPED')}</span>
+                          <span class="text-xs font-mono text-inkSoft">Shade: <strong class="text-ink">${esc(r.shade_no || '—')}</strong></span>
+                        </div>
+                        <h4 class="font-bold text-ink text-sm pt-1">${esc(r.name)}</h4>
+                      </div>
+                      <div class="flex items-center justify-end gap-2 pt-2.5 border-t border-elevated/70">
+                        <button onclick="openQualityModal('${esc(r.id)}')" class="flex-1 py-2 px-3 rounded-xl bg-base border border-elevated hover:border-accent text-xs text-inkSoft transition">Edit</button>
+                        <button onclick="confirmDeleteMasterItem('qualities', '${esc(r.id)}', '${esc(r.name)}')" class="px-3 py-2 rounded-xl bg-wine/20 hover:bg-wine/35 text-[#F4B4CB] text-xs transition">Del</button>
+                      </div>
+                    </div>
+                  `).join('')}
+                </div>`
+          }
         `;
       } else {
         // Quality Groups tab
@@ -4094,6 +4113,14 @@ end $$;`;
 
     function openOrderModal(editId = null) {
       const o = editId ? state.db.sales_orders.find((x) => x.id === editId) : null;
+      if (o) {
+        const enriched = getEnrichedOrders().find((x) => x.id === o.id);
+        if (enriched && (enriched.status !== 'PENDING' || enriched.beam_count > 0)) {
+          showToast(`Cannot edit ${o.order_id} once it is in ${enriched.status} status.`, 'warning');
+          return;
+        }
+      }
+      const oType = o ? (o.order_type || 'IN_HOUSE') : 'IN_HOUSE';
       const parties = getPartyList();
       const qualities = getQualityList();
 
@@ -4102,9 +4129,25 @@ end $$;`;
           <div class="flex items-center justify-between border-b border-elevated pb-3">
             <div>
               <h3 class="text-lg font-bold text-ink">${o ? 'Edit Sales Order' : 'Add Sales Order'}</h3>
-              <p class="text-xs text-muted mt-0.5">Clean order entry — Customer, Yarn Quality, Ends (Tar) & Meter</p>
+              <p class="text-xs text-muted mt-0.5">Clean order entry — Type, Customer, Yarn Quality, Ends (Tar) & Meter</p>
             </div>
             <button type="button" onclick="closeModal()" class="text-muted hover:text-ink">✕</button>
+          </div>
+
+          <!-- Sales Order Type Toggle (Recorded in Production too) -->
+          <div class="grid grid-cols-2 gap-2 p-1 rounded-xl bg-base border border-elevated">
+            <label class="cursor-pointer">
+              <input type="radio" name="order_type" value="IN_HOUSE" ${oType !== 'JOB' ? 'checked' : ''} class="sr-only peer" />
+              <div class="text-center py-2 rounded-lg text-xs font-bold transition peer-checked:bg-accent peer-checked:text-base text-inkSoft">
+                IN-HOUSE (Own Sales)
+              </div>
+            </label>
+            <label class="cursor-pointer">
+              <input type="radio" name="order_type" value="JOB" ${oType === 'JOB' ? 'checked' : ''} class="sr-only peer" />
+              <div class="text-center py-2 rounded-lg text-xs font-bold transition peer-checked:bg-warn peer-checked:text-base text-inkSoft">
+                JOB WORK (No Billing)
+              </div>
+            </label>
           </div>
 
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -4165,6 +4208,7 @@ end $$;`;
 
       const payload = {
         order_id,
+        order_type: String(fd.get('order_type') || 'IN_HOUSE'),
         party_name: String(fd.get('party_name') || '').trim().toUpperCase(),
         quality: String(fd.get('quality') || '').trim().toUpperCase(),
         tar: r2(fd.get('tar') || 0),
@@ -4249,41 +4293,74 @@ end $$;`;
 
     function getNextBeamNoForMachine(machineId) {
       if (!machineId) return '';
-      const machineBeams = state.db.production_beams.filter((b) => b.machine_id === machineId);
+      const target = String(machineId).trim().toUpperCase();
+      const machineBeams = state.db.production_beams.filter(
+        (b) => String(b.machine_id || '').trim().toUpperCase() === target
+      );
       if (machineBeams.length === 0) return '1';
-      let maxNum = 0;
+      let maxNum = -1;
       let prefix = '';
+      let padLen = 0;
       machineBeams.forEach((b) => {
-        const m = String(b.beam_no || '').match(/^(.*?)(\d+)$/);
+        const m = String(b.beam_no || '').trim().match(/^(.*?)(\d+)$/);
         if (m) {
           const n = parseInt(m[2], 10);
           if (n >= maxNum) {
             maxNum = n;
             prefix = m[1];
+            padLen = m[2].startsWith('0') && m[2].length > 1 ? m[2].length : 0;
           }
         }
       });
-      return maxNum > 0 ? `${prefix}${maxNum + 1}` : '1';
+      if (maxNum < 0) return '1';
+      const nextStr = padLen > 0 ? String(maxNum + 1).padStart(padLen, '0') : String(maxNum + 1);
+      return `${prefix}${nextStr}`;
     }
 
-    function buildYarnUsageRowHTML(rowData = {}, editBeamId = null) {
-      const lots = getStockLots(editBeamId);
+    function getSelectedOrderQuality() {
+      const orderId = document.getElementById('prodOrderSelect')?.value || '';
+      if (!orderId) return '';
+      const ord = state.db.sales_orders.find((o) => o.order_id === orderId);
+      return ord ? ord.quality : '';
+    }
+
+    function buildYarnInvoiceOptionsHTML(selectedInv = '', editBeamId = null, filterQuality = '') {
+      const qTarget = String(filterQuality || '').trim().toUpperCase();
+      if (!qTarget) {
+        return `<option value="">Select Sales Order first...</option>`;
+      }
+
+      const matchingLots = getStockLots(editBeamId).filter((l) => {
+        const sameQuality = String(l.quality || '').trim().toUpperCase() === qTarget;
+        const hasStock = l.available_qty > 0.0005 || (selectedInv && l.invoice_no === selectedInv);
+        return sameQuality && hasStock;
+      });
+
+      if (matchingLots.length === 0) {
+        return `<option value="">No available yarn stock for ${esc(filterQuality)}</option>`;
+      }
+
+      return `
+        <option value="">Select Yarn Invoice (${esc(filterQuality)})...</option>
+        ${matchingLots.map((l) => {
+          const tagStr = l.is_outsourced ? ` [📍 ${l.place_tag}]` : '';
+          const jobStr = l.purchase_type === 'JOB' ? ' [JOB]' : '';
+          return `<option value="${esc(l.invoice_no)}" ${selectedInv === l.invoice_no ? 'selected' : ''}>
+            ${esc(l.invoice_no)}${jobStr}${tagStr} — ${esc(l.quality)} (Avail: ${l.available_qty.toFixed(3)} kg)
+          </option>`;
+        }).join('')}
+      `;
+    }
+
+    function buildYarnUsageRowHTML(rowData = {}, editBeamId = null, forceJob = false, filterQuality = '') {
       const inv = rowData.invoice_no || '';
-      const isJob = inv ? getInvoicePurchaseType(inv) === 'JOB' : false;
+      const isJob = forceJob || (inv ? getInvoicePurchaseType(inv) === 'JOB' : false);
 
       return `
         <div class="yarn-usage-row rounded-xl bg-base border ${isJob ? 'border-warn/50' : 'border-elevated'} p-3.5 space-y-2.5">
           <div class="flex items-center gap-2">
             <select name="row_invoice_no" required onchange="onYarnRowInvoiceChange(this)" class="flex-1 min-w-0 px-3 py-2 rounded-xl bg-surface border border-elevated text-xs sm:text-sm text-ink focus:outline-none focus:border-accent">
-              <option value="">Select Yarn Invoice...</option>
-              ${lots.map((l) => {
-                const disabled = l.available_qty <= 0.0005 && l.invoice_no !== inv;
-                const tagStr = l.is_outsourced ? ` [📍 ${l.place_tag}]` : '';
-                const jobStr = l.purchase_type === 'JOB' ? ' [JOB]' : '';
-                return `<option value="${esc(l.invoice_no)}" ${inv === l.invoice_no ? 'selected' : ''} ${disabled ? 'disabled' : ''}>
-                  ${esc(l.invoice_no)}${jobStr}${tagStr} — ${esc(l.quality)} (Avail: ${l.available_qty.toFixed(3)} kg)
-                </option>`;
-              }).join('')}
+              ${buildYarnInvoiceOptionsHTML(inv, editBeamId, filterQuality)}
             </select>
             <button type="button" onclick="solveYarnRowFormula(this, true)" title="Auto-solve missing variable using Beam Meter" class="px-2.5 py-2 rounded-xl bg-accent/15 hover:bg-accent/25 text-accent border border-accent/35 text-xs font-semibold shrink-0">Solve</button>
             <button type="button" onclick="removeYarnUsageRow(this)" title="Remove yarn row" class="px-2.5 py-2 rounded-xl bg-wine/20 hover:bg-wine/35 text-[#F4B4CB] text-xs font-semibold shrink-0">✕</button>
@@ -4311,13 +4388,17 @@ end $$;`;
               <input type="number" step="0.001" name="row_billing_qty" readonly value="${!isJob && rowData.billing_qty ? r3(rowData.billing_qty).toFixed(3) : ''}" placeholder="Auto" class="w-full px-2.5 py-1.5 rounded-lg bg-surface/60 border border-ok/30 text-xs sm:text-sm text-ok font-semibold tabular-nums cursor-not-allowed" />
             </div>
             <div class="row-job-badge col-span-2 ${isJob ? 'flex' : 'hidden'} items-center justify-center rounded-lg bg-warn/10 border border-warn/35 px-2.5 py-1.5 text-[11px] font-semibold text-warn">
-              JOB WORK YARN — Billing Hidden
+              JOB WORK — Billing Hidden
             </div>
           </div>
 
           <p class="row-formula-hint text-[11px] text-muted">Formula: (Ends × Beam Meter × Denier) / 90,00,000</p>
         </div>
       `;
+    }
+
+    function isSelectedOrderJob() {
+      return (document.getElementById('prodOrderTypeInput')?.value || 'IN_HOUSE') === 'JOB';
     }
 
     function openProductionModal(editId = null, prefillMachineId = '', prefillOrderId = '') {
@@ -4334,30 +4415,55 @@ end $$;`;
         return;
       }
 
+      const enrichedOrders = getEnrichedOrders();
+      if (!editId && prefillOrderId) {
+        const preOrd = enrichedOrders.find((o) => o.order_id === prefillOrderId);
+        if (preOrd && preOrd.is_running) {
+          showToast(`Sales Order ${prefillOrderId} is already RUNNING on Machine ${preOrd.running_machine_id}. One order cannot run on 2 machines.`, 'error');
+          return;
+        }
+      }
+
       prodEditBeamId = editId;
       const b = editId ? state.db.production_beams.find((x) => x.id === editId) : null;
       const existingUsages = b ? state.db.beam_yarn_usage.filter((u) => u.beam_id === b.id) : [];
       const defaultRows = existingUsages.length > 0 ? existingUsages : [{}];
       const initialBeamNo = b ? b.beam_no : (prefillMachineId ? getNextBeamNoForMachine(prefillMachineId) : '');
       const initialDateComplete = b && b.date_complete ? String(b.date_complete).slice(0, 10) : '';
+      const initialOrderId = b ? b.order_id : prefillOrderId;
+      const initialOrderObj = initialOrderId ? enrichedOrders.find((o) => o.order_id === initialOrderId) : null;
+      const initialOrderType = b
+        ? (b.order_type || initialOrderObj?.order_type || 'IN_HOUSE')
+        : (initialOrderObj?.order_type || 'IN_HOUSE');
+      const initialOrderQuality = initialOrderObj ? initialOrderObj.quality : '';
+
+      // Show only IDLE machines (plus current machine when editing an existing beam)
+      const availableMachines = state.db.machines.filter(
+        (m) => m.status === 'IDLE' || (b && m.machine_id === b.machine_id)
+      );
 
       openModal(`
         <form onsubmit="handleSaveProduction(event, '${esc(editId || '')}')" class="p-6 space-y-5 max-h-[90vh] overflow-y-auto">
           <div class="flex items-center justify-between border-b border-elevated pb-3">
             <div>
-              <h3 class="text-lg font-bold text-ink">${b ? 'Edit Production Beam' : 'Add Production Beam'}</h3>
-              <p class="text-xs text-muted mt-0.5">Select Machine (auto Beam No +1) → Select Sales Order → Enter Panna & Yarn Details</p>
+              <div class="flex flex-wrap items-center gap-2">
+                <h3 class="text-lg font-bold text-ink">${b ? 'Edit Production Beam' : 'Add Production Beam'}</h3>
+                <span id="prodOrderTypeBadge">${statusBadge(initialOrderType === 'JOB' ? 'JOB' : 'IN_HOUSE')}</span>
+              </div>
+              <p class="text-xs text-muted mt-0.5">Select IDLE Machine (auto Beam No +1) → Select Sales Order → Enter Panna & Matching Quality Yarn</p>
             </div>
             <button type="button" onclick="closeModal()" class="text-muted hover:text-ink">✕</button>
           </div>
 
+          <input type="hidden" id="prodOrderTypeInput" name="order_type" value="${esc(initialOrderType)}" />
+
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-            <!-- 1. MACHINE ID -->
+            <!-- 1. MACHINE ID (IDLE MACHINES ONLY) -->
             <div>
-              <label class="block text-xs font-medium text-muted mb-1">MACHINE ID *</label>
+              <label class="block text-xs font-medium text-muted mb-1">MACHINE ID (IDLE ONLY) *</label>
               <select id="prodMachineSelect" name="machine_id" required onchange="onProdMachineChange(this.value)" class="w-full px-3 py-2 rounded-xl bg-base border border-elevated text-sm text-ink focus:outline-none focus:border-accent">
-                <option value="">Select Machine...</option>
-                ${state.db.machines.map((m) => {
+                <option value="">${availableMachines.length ? 'Select IDLE Machine...' : 'No IDLE Machines Available'}</option>
+                ${availableMachines.map((m) => {
                   const sel = (b && b.machine_id === m.machine_id) || (!b && prefillMachineId === m.machine_id);
                   return `<option value="${esc(m.machine_id)}" ${sel ? 'selected' : ''}>${esc(m.machine_id)} — ${esc(m.name_m)} (${esc(m.status)})</option>`;
                 }).join('')}
@@ -4370,16 +4476,23 @@ end $$;`;
               <input id="prodBeamNoInput" name="beam_no" data-auto-replace="1" required ${b ? 'readonly' : ''} value="${esc(initialBeamNo)}" placeholder="Auto (+1 on machine)" class="w-full px-3.5 py-2 rounded-xl bg-base border border-elevated text-sm text-ink uppercase ${b ? 'opacity-60 cursor-not-allowed' : ''} focus:outline-none focus:border-accent" />
             </div>
 
-            <!-- 3. SALES ORDER (SHOWS PARTY NAME, TAR & METER) -->
+            <!-- 3. SALES ORDER (SHOWS PARTY NAME, TYPE, TAR & METER — DISABLES ALREADY RUNNING ORDERS) -->
             <div>
               <label class="block text-xs font-medium text-muted mb-1">SALES ORDER *</label>
               <select id="prodOrderSelect" name="order_id" required onchange="onProdOrderSelectChange(this.value)" class="w-full px-3 py-2 rounded-xl bg-base border border-elevated text-sm text-ink focus:outline-none focus:border-accent">
                 <option value="">Select Sales Order...</option>
-                ${getEnrichedOrders().map((o) => `
-                  <option value="${esc(o.order_id)}" ${(b && b.order_id === o.order_id) || (!b && prefillOrderId === o.order_id) ? 'selected' : ''}>
-                    ${esc(o.party_name)} | Tar: ${r2(o.tar)} | Meter: ${r2(o.ord_meter)} m (${esc(o.order_id)} • ${esc(o.quality)})
-                  </option>
-                `).join('')}
+                ${enrichedOrders.map((o) => {
+                  const isCurrentEditOrder = b && b.order_id === o.order_id;
+                  const isSelected = isCurrentEditOrder || (!b && prefillOrderId === o.order_id);
+                  const blockedRunning = o.is_running && !isCurrentEditOrder;
+                  const typeTag = o.order_type === 'JOB' ? '[JOB] ' : '[IN-HOUSE] ';
+                  const runTag = blockedRunning ? ` [RUNNING ON ${o.running_machine_id}]` : '';
+                  return `
+                    <option value="${esc(o.order_id)}" ${isSelected ? 'selected' : ''} ${blockedRunning ? 'disabled' : ''}>
+                      ${typeTag}${esc(o.party_name)} | Tar: ${r2(o.tar)} | Meter: ${r2(o.ord_meter)} m (${esc(o.order_id)} • ${esc(o.quality)})${runTag}
+                    </option>
+                  `;
+                }).join('')}
               </select>
             </div>
 
@@ -4436,7 +4549,7 @@ end $$;`;
             </div>
 
             <div id="yarnUsageRowsContainer" class="space-y-3">
-              ${defaultRows.map((r) => buildYarnUsageRowHTML(r, editId)).join('')}
+              ${defaultRows.map((r) => buildYarnUsageRowHTML(r, editId, initialOrderType === 'JOB', initialOrderQuality)).join('')}
             </div>
 
             <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-base border border-elevated px-4 py-2.5 text-xs">
@@ -4480,18 +4593,41 @@ end $$;`;
 
     function onProdOrderSelectChange(orderId) {
       const ord = state.db.sales_orders.find((o) => o.order_id === orderId);
-      if (!ord) return;
-      const metEl = document.getElementById('prodMeterInput');
-      const tarEl = document.getElementById('prodTarInput');
+      const orderType = ord ? (ord.order_type || 'IN_HOUSE') : 'IN_HOUSE';
+      const orderQuality = ord ? ord.quality : '';
 
-      if (metEl && ord.ord_meter) setInitialAutoValue(metEl, r2(ord.ord_meter));
-      if (tarEl && ord.tar) setInitialAutoValue(tarEl, r2(ord.tar));
+      const typeInput = document.getElementById('prodOrderTypeInput');
+      const typeBadge = document.getElementById('prodOrderTypeBadge');
+      if (typeInput) typeInput.value = orderType;
+      if (typeBadge) typeBadge.innerHTML = statusBadge(orderType === 'JOB' ? 'JOB' : 'IN_HOUSE');
 
-      // Propagate initial Ends (Tar) to the first yarn row
-      const firstRowTar = document.querySelector('#yarnUsageRowsContainer .yarn-usage-row input[name="row_tar"]');
-      if (firstRowTar && ord.tar) {
-        setInitialAutoValue(firstRowTar, r2(ord.tar));
+      if (ord) {
+        const metEl = document.getElementById('prodMeterInput');
+        const tarEl = document.getElementById('prodTarInput');
+
+        if (metEl && ord.ord_meter) setInitialAutoValue(metEl, r2(ord.ord_meter));
+        if (tarEl && ord.tar) setInitialAutoValue(tarEl, r2(ord.tar));
+
+        // Propagate initial Ends (Tar) to the first yarn row
+        const firstRowTar = document.querySelector('#yarnUsageRowsContainer .yarn-usage-row input[name="row_tar"]');
+        if (firstRowTar && ord.tar) {
+          setInitialAutoValue(firstRowTar, r2(ord.tar));
+        }
       }
+
+      // Filter every Yarn Invoice dropdown strictly to the selected Sales Order's quality
+      const qTarget = String(orderQuality || '').trim().toUpperCase();
+      document.querySelectorAll('#yarnUsageRowsContainer .yarn-usage-row select[name="row_invoice_no"]').forEach((sel) => {
+        const prevInv = sel.value;
+        const prevPurchase = prevInv ? state.db.purchases.find((p) => p.invoice_no === prevInv) : null;
+        const keepPrev = prevPurchase && qTarget && String(prevPurchase.material || '').trim().toUpperCase() === qTarget;
+        const nextInv = keepPrev ? prevInv : '';
+
+        sel.innerHTML = buildYarnInvoiceOptionsHTML(nextInv, prodEditBeamId, orderQuality);
+        sel.value = nextInv;
+        onYarnRowInvoiceChange(sel);
+      });
+
       onProdBeamMeterChange();
     }
 
@@ -4536,7 +4672,7 @@ end $$;`;
       const row = selectEl.closest('.yarn-usage-row');
       if (!row) return;
       const inv = selectEl.value;
-      const isJob = inv ? getInvoicePurchaseType(inv) === 'JOB' : false;
+      const isJob = isSelectedOrderJob() || (inv ? getInvoicePurchaseType(inv) === 'JOB' : false);
 
       row.classList.toggle('border-warn/50', isJob);
       row.classList.toggle('border-elevated', !isJob);
@@ -4569,9 +4705,10 @@ end $$;`;
         usedTar += parseFloat(inp.value) || 0;
       });
       const suggestedTar = topTar > 0 ? (topTar - usedTar > 0 ? r2(topTar - usedTar) : r2(topTar)) : '';
+      const selectedQuality = getSelectedOrderQuality();
 
       const wrapper = document.createElement('div');
-      wrapper.innerHTML = buildYarnUsageRowHTML({ tar: suggestedTar }, prodEditBeamId);
+      wrapper.innerHTML = buildYarnUsageRowHTML({ tar: suggestedTar }, prodEditBeamId, isSelectedOrderJob(), selectedQuality);
       const newRow = wrapper.firstElementChild;
       container.appendChild(newRow);
       const tarInput = newRow.querySelector('input[name="row_tar"]');
@@ -4607,7 +4744,7 @@ end $$;`;
 
     function updateRowBillingQty(row) {
       const inv = row.querySelector('select[name="row_invoice_no"]')?.value || '';
-      const isJob = inv ? getInvoicePurchaseType(inv) === 'JOB' : false;
+      const isJob = isSelectedOrderJob() || (inv ? getInvoicePurchaseType(inv) === 'JOB' : false);
       const bQtyEl = row.querySelector('input[name="row_billing_qty"]');
       if (!bQtyEl) return;
       if (isJob) {
@@ -4711,6 +4848,7 @@ end $$;`;
       const prodDisplay = document.getElementById('prodTotalUsedDisplay');
       const billDisplay = document.getElementById('prodTotalBillingDisplay');
       const billWrap = document.getElementById('prodTotalBillingWrap');
+      const orderIsJob = isSelectedOrderJob();
       let totalProd = 0;
       let totalBill = 0;
       let allJob = true;
@@ -4718,7 +4856,7 @@ end $$;`;
 
       document.querySelectorAll('#yarnUsageRowsContainer .yarn-usage-row').forEach((row) => {
         const inv = row.querySelector('select[name="row_invoice_no"]')?.value || '';
-        const isJob = inv ? getInvoicePurchaseType(inv) === 'JOB' : false;
+        const isJob = orderIsJob || (inv ? getInvoicePurchaseType(inv) === 'JOB' : false);
         if (inv) hasSelectedInv = true;
         if (!isJob) allJob = false;
         totalProd += parseFloat(row.querySelector('input[name="row_used_qty"]')?.value || 0);
@@ -4729,7 +4867,7 @@ end $$;`;
 
       if (prodDisplay) prodDisplay.textContent = `${r3(totalProd).toFixed(3)} kg`;
       if (billDisplay) billDisplay.textContent = `${r3(totalBill).toFixed(3)} kg`;
-      if (billWrap) billWrap.classList.toggle('hidden', hasSelectedInv && allJob);
+      if (billWrap) billWrap.classList.toggle('hidden', orderIsJob || (hasSelectedInv && allJob));
     }
 
     async function handleSaveProduction(e, editId) {
@@ -4738,6 +4876,9 @@ end $$;`;
       const beam_no = String(fd.get('beam_no') || '').trim().toUpperCase();
       const machine_id = String(fd.get('machine_id') || '');
       const order_id = String(fd.get('order_id') || '');
+      const ordObjForType = state.db.sales_orders.find((o) => o.order_id === order_id);
+      const order_type = ordObjForType?.order_type || String(fd.get('order_type') || 'IN_HOUSE');
+      const isOrderJob = order_type === 'JOB';
       const meter = r2(fd.get('meter') || 0);
       const tar = r2(fd.get('tar') || 0);
       const panno = r2(fd.get('panno') || 0);
@@ -4761,14 +4902,25 @@ end $$;`;
         return;
       }
 
-      // Collect yarn usage rows (meter locked to Beam Meter; Sales Denier / Billing Qty strictly 0 for JOB)
+      // Enforce: One Sales Order can only be RUNNING on one machine at a time
+      if (is_active) {
+        const runningSameOrder = state.db.production_beams.find(
+          (b) => b.order_id === order_id && !b.date_complete && b.id !== editId
+        );
+        if (runningSameOrder) {
+          showToast(`Sales Order ${order_id} is already RUNNING on Machine ${runningSameOrder.machine_id} (Beam #${runningSameOrder.beam_no}). One order cannot run on 2 machines.`, 'error');
+          return;
+        }
+      }
+
+      // Collect yarn usage rows (meter locked to Beam Meter; Sales Denier / Billing Qty strictly 0 for JOB order or JOB yarn)
       const rowEls = [...document.querySelectorAll('#yarnUsageRowsContainer .yarn-usage-row')];
       const usages = [];
       const reqByInvoice = {};
 
       for (const row of rowEls) {
         const inv = row.querySelector('select[name="row_invoice_no"]')?.value || '';
-        const isJob = inv ? getInvoicePurchaseType(inv) === 'JOB' : false;
+        const isJob = isOrderJob || (inv ? getInvoicePurchaseType(inv) === 'JOB' : false);
         const rTar = r2(row.querySelector('input[name="row_tar"]')?.value || 0);
         const rProdDen = r2(row.querySelector('input[name="row_prod_denier"]')?.value || 0);
         const rQty = r3(row.querySelector('input[name="row_used_qty"]')?.value || 0);
@@ -4800,7 +4952,6 @@ end $$;`;
       // Validate available stock (excluding this beam if editing)
       const stockMap = Object.fromEntries(getStockLots(editId).map((l) => [l.invoice_no, l]));
       const ordObj = state.db.sales_orders.find((o) => o.order_id === order_id);
-      let qualityWarn = false;
 
       for (const [inv, needed] of Object.entries(reqByInvoice)) {
         const lot = stockMap[inv];
@@ -4808,12 +4959,13 @@ end $$;`;
           showToast(`Yarn invoice ${inv} not found.`, 'error');
           return;
         }
+        if (ordObj && String(lot.quality || '').trim().toUpperCase() !== String(ordObj.quality || '').trim().toUpperCase()) {
+          showToast(`Yarn invoice ${inv} (${lot.quality}) does not match Sales Order quality (${ordObj.quality}).`, 'error');
+          return;
+        }
         if (needed > lot.available_qty + 0.0005) {
           showToast(`Insufficient available yarn for ${inv}: need ${needed.toFixed(3)} kg, only ${lot.available_qty.toFixed(3)} kg available.`, 'error');
           return;
-        }
-        if (ordObj && lot.quality !== ordObj.quality) {
-          qualityWarn = true;
         }
       }
 
@@ -4823,6 +4975,7 @@ end $$;`;
         beam_no,
         machine_id,
         order_id,
+        order_type,
         meter,
         tar,
         denier: firstProdDenier,
@@ -4885,9 +5038,6 @@ end $$;`;
 
         closeModal();
         showToast(`Beam #${beam_no} saved (${is_active ? 'RUNNING on ' + machine_id : 'COMPLETED'}) — Stock & Sales Order updated.`);
-        if (qualityWarn) {
-          showToast('Note: One or more yarn invoices have a different quality than the Sales Order.', 'warning');
-        }
         render();
       } catch (err) {
         showToast('Production save failed: ' + err.message, 'error');
